@@ -24,11 +24,20 @@ _load_env_file()
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse
 
+from contextlib import asynccontextmanager  # noqa: E402
+
+from . import compiler  # noqa: E402
 from .session import Night
 from .validation import MONEY, validate
 
 logging.basicConfig(level=logging.INFO)
-app = FastAPI(title="Night Watch")
+@asynccontextmanager
+async def lifespan(_app):
+    await compiler.warm_up()
+    yield
+
+
+app = FastAPI(title="Night Watch", lifespan=lifespan)
 nights = {}   # session_id -> Night
 
 

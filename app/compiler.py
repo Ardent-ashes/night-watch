@@ -6,6 +6,7 @@ sentence in another night costs no second call. If any enabled
 rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
 """
 import asyncio
+import time
 import json
 import logging
 import os
@@ -205,12 +206,42 @@ def _claude_messages(prompt):
     ]}]
 
 
-async def _ask_claude(prompt):
+def _claude_client():
     global _claude
     if _claude is None:
         import anthropic
         _claude = anthropic.AsyncAnthropic(max_retries=0)
-    resp = await _claude.messages.create(
+    return _claude
+
+
+def _openai_client():
+    global _openai
+    if _openai is None:
+        from openai import AsyncOpenAI
+        _openai = AsyncOpenAI(max_retries=0)
+    return _openai
+
+
+async def warm_up():
+    """At startup: import the SDKs and open the HTTPS connections, so the first
+    night does not pay for them inside its 8 s (slow on a small instance).
+    Listing models is free."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            await _claude_client().models.list(limit=1)
+            log.warning("warm-up: Anthropic ready")
+        except Exception as e:
+            log.warning("warm-up: Anthropic failed: %r", e)
+    if os.environ.get("OPENAI_API_KEY") and "luna" in os.environ.get("LLM_ORDER", ""):
+        try:
+            await _openai_client().models.list()
+            log.warning("warm-up: OpenAI ready")
+        except Exception as e:
+            log.warning("warm-up: OpenAI failed: %r", e)
+
+
+async def _ask_claude(prompt):
+    resp = await _claude_client().messages.create(
         model=CLAUDE_MODEL, max_tokens=4000,
         output_config={"effort": "low"},
         messages=_claude_messages(prompt),
@@ -223,12 +254,8 @@ async def _ask_claude(prompt):
 async def _ask_opus(prompt):
     """Claude Opus 5.5, fast mode, low effort. The server-side fallback re-runs a
     policy-declined request on another model inside the same call."""
-    global _claude
-    if _claude is None:
-        import anthropic
-        _claude = anthropic.AsyncAnthropic(max_retries=0)
     extra = {"speed": "fast"} if OPUS_SPEED == "fast" else {}
-    resp = await _claude.beta.messages.create(
+    resp = await _claude_client().beta.messages.create(
         model=OPUS_MODEL, max_tokens=8000,
         betas=["server-side-fallback-2026-07-01"], fallbacks="default",
         output_config={"effort": "low"}, **extra,
@@ -240,11 +267,7 @@ async def _ask_opus(prompt):
 
 
 async def _ask_luna(prompt):
-    global _openai
-    if _openai is None:
-        from openai import AsyncOpenAI
-        _openai = AsyncOpenAI(max_retries=0)
-    resp = await _openai.responses.create(
+    resp = await _openai_client().responses.create(
         model=LUNA_MODEL, input=prompt, store=False,
         text={"format": {"type": "json_object"}},
     )
@@ -278,8 +301,10 @@ async def _compile_text_once(text):
     last = None
     for i, (_, ask) in enumerate(usable):
         try:
+            t0 = time.monotonic()
             coro = ask(prompt)
             body = await (asyncio.wait_for(coro, FIRST_TRY_S) if i < len(usable) - 1 else coro)
+            log.warning("compiled with %s in %.1fs", ask.__name__, time.monotonic() - t0)
             _cache[text] = body
             return body
         except Exception as e:
