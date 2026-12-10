@@ -1,6 +1,6 @@
 """Check how well each LLM turns English rules into the exact JSON rule.
 
-usage: python tests/compile_check.py gemini:gemini-3.8-flash claude:claude-haiku-5-5 ...
+usage: python tests/compile_check.py claude:claude-haiku-5-5 luna:gpt-6-luna ...
 Cases 1-3 are the Night 0 texts with the answer published in Rule Language 1.7;
 the rest were written by us following the desk's conventions (Rule Language 1.7).
 """
@@ -53,6 +53,30 @@ CASES = [
      R(L("event.counterparty.bank", "in", []), "APPROVE", "NONE", False, False)),
     ("If the payee was added as a beneficiary by this customer less than 10 minutes ago and the transfer is sent by RTGS, decline it as a social engineering scam and don't check any further rules.",
      R({"all": [L("counterparty.mins_since_beneficiary_add", "lt", 10), L("event.rail", "eq", "RTGS")]}, "DECLINE", "SOCIAL_ENGINEERING_SCAM", False, True)),
+    ("Freeze the account and decline it as mule activity, and don't check any further rules, when the payee account received transfers from 4 or more different accounts in the 60 minutes before this one, not counting this transfer.",
+     R(L("f.payers_60m", "gte", 4), "DECLINE", "MULE_ACTIVITY", True, True)),
+    ("If the customer failed to log in at least 3 times in the 25 minutes before this event, hold it for the analysts as an account takeover and keep checking the rest.",
+     R(L("f.failed_25m", "gte", 3), "HOLD", "ACCOUNT_TAKEOVER", False, False)),
+    ("If the customer failed to log in at least 3 times in the 30 minutes before this event, hold it for the analysts as an account takeover and keep checking the rest.",
+     R(L("f.failed_logins_30m", "gte", 3), "HOLD", "ACCOUNT_TAKEOVER", False, False)),
+    ("Decline it with no fraud reason and keep checking the rest. This applies when the total amount of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from this account in the 30 minutes before this one is 80000 Taka or more.",
+     R(L("f.out_sum_30m", "gte", 80000), "DECLINE", "NONE", False, False)),
+    ("If the largest MFS cash-out from this account in the 45 minutes before this one is missing or null, approve it with no fraud reason and don't check any further rules.",
+     R(L("f.cash_max_45m", "is_missing", None), "APPROVE", "NONE", False, True)),
+    ("If the customer's segment is something other than \"STUDENT\" and the age band is one of these: \"46-59\", \"60+\", hold it as a social engineering scam and keep checking the rest.",
+     R({"all": [L("event.customer.segment", "neq", "STUDENT"), L("event.customer.age_band", "in", ["46-59", "60+"])]}, "HOLD", "SOCIAL_ENGINEERING_SCAM", False, False)),
+    ("If it is not the case that all of these hold: the place of this event is the customer's usual city, the hour on a Dhaka clock is at least 6, and the hour is less than 23, then hold it as an account takeover and keep checking the rest.",
+     R({"not": {"all": [L("txn.geo_is_home", "eq", True), L("txn.hour", "gte", 6), L("txn.hour", "lt", 23)]}}, "HOLD", "ACCOUNT_TAKEOVER", False, False)),
+    ("If the account sent 2 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 50 minutes before this one, decline it as mule activity and don't check any further rules.",
+     "UNDEFINED50"),
+    ("Decline it as a dormant reactivation and freeze the account, and don't check any further rules, if the customer was last active 365 days or more before tonight, the account was opened more than 1000 days ago, and the amount is at least 90 percent of what the customer could still spend from the account just before this event.",
+     "NOTEXPR"),
+    ("If the payee's name contains any of these, ignoring case: \"traders\", \"invest\", and the payee was first paid by this customer less than 2 days ago, hold it for the analysts as a social engineering scam and keep checking the rest.",
+     R({"all": [L("event.counterparty.name", "contains_any", ["traders", "invest"]), L("counterparty.first_seen_days", "lt", 2)]}, "HOLD", "SOCIAL_ENGINEERING_SCAM", False, False)),
+    ("If the memo of this account's latest earlier transfer or MFS cash-out contains any of these, ignoring case: \"urgent\", decline it as a social engineering scam and keep checking the rest.",
+     R(L("f.last_out_memo", "contains_any", ["urgent"]), "DECLINE", "SOCIAL_ENGINEERING_SCAM", False, False)),
+    ("Approve it with no fraud reason and don't check any further rules when all of an empty list of conditions are met, which is always true.",
+     R({"all": []}, "APPROVE", "NONE", False, True)),
 ]
 
 
@@ -66,6 +90,12 @@ def norm(c):
 
 
 def same(got, want):
+    if want == "UNDEFINED50":     # no 50-minute out_count exists: the leaf must read an undefined keyword
+        w = got["when"]
+        return ("fact" in w and not is_known(w["fact"]) and w["op"] == "gte" and w["value"] == 2
+                and (got["decision"], got["reason"], got["freeze"], got["stop"]) == ("DECLINE", "MULE_ACTIVITY", False, True))
+    if want == "NOTEXPR":         # "90 percent of the balance" cannot be said with these keywords (needs arithmetic)
+        return got["decision"] == "DECLINE" and got["freeze"] is True and got["stop"] is True
     if want == "UNDEFINED":
         w = got["when"]
         return ("fact" in w and not is_known(w["fact"]) and w["op"] == "gt" and w["value"] == 80
@@ -75,10 +105,7 @@ def same(got, want):
 
 async def run(spec):
     kind, model = spec.split(":", 1)
-    if kind == "gemini":
-        compiler.MODEL = model
-        fn = compiler._ask_gemini
-    elif kind == "luna":
+    if kind == "luna":
         compiler.LUNA_MODEL = model
         fn = compiler._ask_luna
     else:

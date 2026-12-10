@@ -1,6 +1,6 @@
 """Hand-written edge cases for the parts the Night 0 file does not reach.
 
-Rules are put straight into the compiler cache so no Gemini call is made.
+Rules are put straight into the compiler cache so no LLM call is made.
 """
 import asyncio
 import os

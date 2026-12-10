@@ -1,7 +1,7 @@
 """Turn a ruleset's English rule texts into exact rules (Rule Language 1.1 - 1.8).
 
-Each rule text is sent to an LLM once (Claude Haiku first, then Gemini, then
-OpenAI GPT-6 Luna as fallbacks; order set by LLM_ORDER); the compiled rule is cached by its text, so the same
+Each rule text is sent to an LLM once (Claude Haiku first, OpenAI GPT-6 Luna
+as fallback; order set by LLM_ORDER); the compiled rule is cached by its text, so the same
 sentence in another night costs no second call. If any enabled
 rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
 """
@@ -12,7 +12,6 @@ import os
 
 log = logging.getLogger("compiler")
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 LUNA_MODEL = os.environ.get("LUNA_MODEL", "gpt-6-luna")
 TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "7.0"))      # whole ruleset (HTTP limit is 8 s)
@@ -24,7 +23,6 @@ REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM",
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 
 _cache = {}          # rule text -> compiled body (when/decision/reason/freeze/stop)
-_gemini = None
 _claude = None
 _openai = None
 
@@ -70,6 +68,11 @@ STRICT RULES
   (e.g. "it's a transfer to a payee they have never paid before" is just counterparty.is_new eq true; do NOT add event.type).
 - Pick the ONE keyword whose meaning fits exactly, including the window length, the key (same account / customer /
   card / device / payee) and whether the current event counts.
+- The key matters: "the customer failed to log in" counts by customer (f.failed_25m, f.failed_logins_{N}m);
+  only "on/from the same device" counts by device (f.dev_fail_30m, f.dev_big_60m, f.dev_people_60m).
+  "this account" counts by account; "the same card" by card; "the same payee / payee account" by payee.
+- The window length must match exactly. If no keyword has that window (e.g. failed logins in 50 minutes), the rule
+  reads something the table does not define: use a made-up fact name, never the nearest window.
 - If the text mentions something no keyword defines (e.g. a risk score, a window not listed), still write a leaf with a
   descriptive made-up fact name such as "undefined.risk_score"; it will read as missing.
 
@@ -191,18 +194,6 @@ def _parse(text):
     return _check(json.loads(text))
 
 
-async def _ask_gemini(prompt):
-    global _gemini
-    if _gemini is None:
-        from google import genai
-        _gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    resp = await _gemini.aio.models.generate_content(
-        model=MODEL, contents=prompt,
-        config={"response_mime_type": "application/json", "temperature": 0},
-    )
-    return _parse(resp.text)
-
-
 async def _ask_claude(prompt):
     global _claude
     if _claude is None:
@@ -231,7 +222,6 @@ async def _ask_luna(prompt):
 
 
 PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", _ask_claude),
-             "gemini": ("GEMINI_API_KEY", _ask_gemini),
              "luna": ("OPENAI_API_KEY", _ask_luna)}
 
 
@@ -240,7 +230,7 @@ async def _compile_text(text):
     if text in _cache:
         return _cache[text]
     prompt = PROMPT + json.dumps(text, ensure_ascii=False)
-    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,gemini,luna").split(",")]
+    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,luna").split(",")]
     usable = [PROVIDERS[p] for p in order if p in PROVIDERS and os.environ.get(PROVIDERS[p][0])]
     last = None
     for i, (_, ask) in enumerate(usable):

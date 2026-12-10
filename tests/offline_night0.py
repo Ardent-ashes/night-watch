@@ -1,4 +1,4 @@
-"""Run Night 0 in-process without calling Gemini.
+"""Run Night 0 in-process without calling an LLM.
 
 The compiler cache is filled with the compiled form that Rule Language 1.7
 publishes for these exact texts, so this tests everything except the LLM step.
