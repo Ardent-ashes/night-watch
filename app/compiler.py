@@ -256,10 +256,22 @@ PROVIDERS = {"opus": ("ANTHROPIC_API_KEY", _ask_opus),
              "luna": ("OPENAI_API_KEY", _ask_luna)}
 
 
+_inflight = {}       # rule text -> task, so the same text is never sent to the LLM twice at once
+
+
 async def _compile_text(text):
-    """First configured provider in LLM_ORDER, then the next one if it fails."""
     if text in _cache:
         return _cache[text]
+    task = _inflight.get(text)
+    if task is None:
+        task = asyncio.ensure_future(_compile_text_once(text))
+        _inflight[text] = task
+        task.add_done_callback(lambda _t: _inflight.pop(text, None))
+    return await asyncio.shield(task)
+
+
+async def _compile_text_once(text):
+    """First configured provider in LLM_ORDER, then the next one if it fails."""
     prompt = PROMPT + json.dumps(text, ensure_ascii=False)
     order = [p.strip() for p in os.environ.get("LLM_ORDER", "opus,claude,luna").split(",")]
     usable = [PROVIDERS[p] for p in order if p in PROVIDERS and os.environ.get(PROVIDERS[p][0])]

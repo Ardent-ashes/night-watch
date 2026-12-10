@@ -16,6 +16,14 @@ from .validation import MONEY_IN, MONEY_OUT
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
+def _ruleset_of(ev):
+    if ev["type"] == "RULES_UPDATE":
+        return ev["rules"]
+    if ev["type"] == "SESSION_START":
+        return ev["config"]["rules"]
+    return None
+
+
 class Reply:
     def __init__(self, status, body):
         self.status = status
@@ -32,6 +40,7 @@ class Night:
         self.lock = asyncio.Lock()
         self.next = 1                # next seq to process
         self.pending = {}            # seq -> (event, future)
+        self.compiling = {}          # seq -> compile task started on arrival
         self.done = {}               # seq -> (stripped payload, Reply)
         self.given_up = set()
         self.timer = None
@@ -69,6 +78,11 @@ class Night:
             else:
                 fut = asyncio.get_running_loop().create_future()
                 self.pending[seq] = (ev, fut)
+                # Start compiling a ruleset as soon as it arrives, not when its turn comes,
+                # so waiting for a missing event and compiling happen at the same time.
+                rules = _ruleset_of(ev)
+                if rules is not None:
+                    self.compiling[seq] = asyncio.create_task(compile_ruleset(rules))
                 await self._drain()
         return await fut
 
@@ -137,16 +151,20 @@ class Night:
         self.history.append((ev, ts))
         self.default = cfg["rules"].get("default", self.default)
         try:
-            self.ruleset = await compile_ruleset(cfg["rules"])
+            self.ruleset = await self._compiled(ev["seq"], cfg["rules"])
         except CompileError:
             self.ruleset = None
             return Reply(422, {"error": "COMPILATION_FAILED"})
         return Reply(200, dict(ACK))
 
+    async def _compiled(self, seq, rules):
+        task = self.compiling.pop(seq, None)
+        return await (task if task is not None else compile_ruleset(rules))
+
     async def _rules_update(self, ev, ts):
         self.history.append((ev, ts))
         try:
-            self.ruleset = await compile_ruleset(ev["rules"])
+            self.ruleset = await self._compiled(ev["seq"], ev["rules"])
         except CompileError:
             return Reply(422, {"error": "COMPILATION_FAILED"})
         return Reply(200, dict(ACK))
