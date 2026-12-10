@@ -4,6 +4,8 @@ A real-time fraud rule engine for Byte City Bank. It takes one bank event at a t
 `POST /decide`, applies the risk desk's live rules (written in plain English) and returns
 the decision synchronously.
 
+Live service: **https://night-watch-9z1m.onrender.com** (`/health`, `/decide`, interactive docs at `/docs`).
+
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -44,11 +46,35 @@ python tests/replay.py ../problem_set/Night_Watch_Night_0.json http://127.0.0.1:
 python tests/compile_check.py opus:claude-opus-5-5 claude:claude-haiku-5-5       # rule-translation accuracy
 ```
 
+## Test results
+
+Run against the deployed service on 10 Dec 2026, rules compiled live by the LLM:
+
+| Suite | Result |
+|---|---|
+| Night 0 replay (`tests/replay.py`) | 7/7 |
+| Team JSON suite (`tests/json_tests`), checks fixed by the documents | 487/487 (498/498 offline, which adds the 422 cases) |
+| Edge-case nights (13 nights, bursts of 30, 5 nights at once) | 254/254 |
+| Rule translation (`tests/compile_check.py`), Opus 5.5 fast / Haiku 5.5 | 26/26 / 26/26 |
+
+## Design decisions where the documents are open
+
+- **Several matching rules** (none stopping before them): the most severe decision wins
+  (DECLINE > HOLD > APPROVE); `reason_codes` are the matched rules' reasons in evaluation order,
+  without duplicates, and without `NONE` when a real reason is present.
+- **Lost events:** a missing `seq` is given up `gap_timeout_ms` + 2 s after the first event behind it
+  arrived, and every missing `seq` before that event is given up at once. The extra 2 s keeps an
+  event delayed on the network during a burst from becoming `STALE_SEQ`; a late copy of a really
+  dropped event arrives 5.5 s or more after the gap began, so it is still answered `STALE_SEQ`.
+- **`type` that is not a string** (for example `5`): `INVALID_FIELD`.
+- **Rulesets compile on arrival**, while the event may still be waiting for its turn, so the wait and
+  the LLM call overlap.
+
 ## Deploy (Render)
 
 - Build command: `pip install -r requirements.txt`
-- Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Environment: `ANTHROPIC_API_KEY`, optional `OPENAI_API_KEY` (fallback), `LLM_ORDER` (default `opus,claude,luna`); optional `OPUS_MODEL` (default `claude-opus-5-5`), `OPUS_SPEED` (default `fast`), `CLAUDE_MODEL` (default `claude-haiku-5-5`), `LUNA_MODEL` (default `gpt-6-luna`)
+- Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT` (one worker: all state is in memory)
+- Environment: `ANTHROPIC_API_KEY`, optional `OPENAI_API_KEY` (fallback), `LLM_ORDER` (default `opus,claude,luna`; the live service uses `opus,claude`); optional `OPUS_MODEL` (default `claude-opus-5-5`), `OPUS_SPEED` (default `fast`), `CLAUDE_MODEL` (default `claude-haiku-5-5`), `LUNA_MODEL` (default `gpt-6-luna`)
 - Health check path: `/health`
 
 ## Tech stack
