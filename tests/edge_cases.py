@@ -104,11 +104,11 @@ async def main():
         check("insufficient", r["reason_codes"] == ["INSUFFICIENT_FUNDS"] and r["balance_after"] == 500, r)
         # FRAUD on transfer seq 2 marks payee X-9 as confirmed fraud (checked via fact below)
 
-        # gap: send 11 before 10, 10 never comes -> 11 answered after ~1.5s; late 10 -> STALE_SEQ
+        # gap: send 11 before 10, 10 never comes -> 11 answered after ~3.5s (1.5 s + 2 s margin); late 10 -> STALE_SEQ
         t0 = time.time()
         r = await post(ev(sid, 11, "SESSION_END", 30))
         dt = time.time() - t0
-        check("gap wait", r.json()["decision"] == "ACK" and 1.3 < dt < 3, (r.text, dt))
+        check("gap wait", r.json()["decision"] == "ACK" and 3.3 < dt < 4.5, (r.text, dt))
         r = await post(ev(sid, 10, "SIM_SWAP", 20, customer=CUST)); check("stale", r.json() == {"error": "STALE_SEQ"}, r.text)
         r = await post(ev(sid, 11, "SESSION_END", 30)); check("dup after gap", r.json()["decision"] == "ACK")
 

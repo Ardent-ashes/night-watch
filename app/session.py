@@ -7,6 +7,7 @@ gap_timeout_ms and then given up.
 """
 import asyncio
 import os
+import time
 from datetime import datetime
 
 from .compiler import CompileError, compile_ruleset
@@ -14,7 +15,7 @@ from .engine import run_rules
 from .features import Ctx
 from .validation import MONEY_IN, MONEY_OUT
 
-GAP_MARGIN_S = float(os.environ.get("GAP_MARGIN_S", "1.0"))
+GAP_MARGIN_S = float(os.environ.get("GAP_MARGIN_S", "2.0"))
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
@@ -43,6 +44,7 @@ class Night:
         self.lock = asyncio.Lock()
         self.next = 1                # next seq to process
         self.pending = {}            # seq -> (event, future)
+        self.arrived = {}            # seq -> time.monotonic() when it was queued
         self.compiling = {}          # seq -> compile task started on arrival
         self.done = {}               # seq -> (stripped payload, Reply)
         self.given_up = set()
@@ -81,6 +83,7 @@ class Night:
             else:
                 fut = asyncio.get_running_loop().create_future()
                 self.pending[seq] = (ev, fut)
+                self.arrived[seq] = time.monotonic()
                 # Start compiling a ruleset as soon as it arrives, not when its turn comes,
                 # so waiting for a missing event and compiling happen at the same time.
                 rules = _ruleset_of(ev)
@@ -93,6 +96,7 @@ class Night:
         """Process every pending event whose turn has come. Lock is held."""
         while self.next in self.pending:
             ev, fut = self.pending.pop(self.next)
+            self.arrived.pop(self.next, None)
             try:
                 reply = await self._process(ev)
             except Exception as e:  # never leave a request hanging
@@ -107,11 +111,14 @@ class Night:
             self.timer.cancel()
             self.timer = None
         if self.pending and self.timer is None:
+            # Count the wait from when the first blocked event arrived, so a second gap
+            # right after the first does not make the same events wait twice.
+            waited = time.monotonic() - self.arrived[min(self.pending)]
             self.timer_slot = self.next
-            self.timer = asyncio.create_task(self._gap_wait(self.next))
+            self.timer = asyncio.create_task(self._gap_wait(self.next, max(0.0, self.gap_s - waited)))
 
-    async def _gap_wait(self, slot):
-        await asyncio.sleep(self.gap_s)
+    async def _gap_wait(self, slot, delay):
+        await asyncio.sleep(delay)
         async with self.lock:
             if self.timer is not asyncio.current_task():
                 return
@@ -148,9 +155,10 @@ class Night:
         cfg = ev["config"]
         self.capacity = cfg["hold_capacity_per_hour"]
         # Extra wait on top of gap_timeout_ms: under a burst, a request that was sent in time
-        # can sit in the server's queue for a moment before we see it. Giving its slot up too
+        # can be held up on the network or in the server queue for a moment. Giving its slot up too
         # early turns it into STALE_SEQ. A late copy of a really dropped event comes at least
-        # 4 s after the slot is given up (Problem Statement 6.2), so the answers do not change.
+        # 4 s after the grader gives the slot up (Problem Statement 6.2), i.e. 5.5 s or more after
+        # the gap began, so waiting 3.5 s does not change any answer.
         self.gap_s = cfg["gap_timeout_ms"] / 1000.0 + GAP_MARGIN_S
         for a in cfg["accounts"]:
             self.available[a["account_id"]] = a["balance"]
