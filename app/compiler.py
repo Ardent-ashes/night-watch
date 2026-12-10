@@ -1,0 +1,214 @@
+"""Turn a ruleset's English rule texts into exact rules (Rule Language 1.1 - 1.8).
+
+Each rule text is sent to Gemini once; the compiled rule is cached by its text,
+so the same sentence in another night costs no second call. If any enabled
+rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
+"""
+import asyncio
+import json
+import logging
+import os
+
+log = logging.getLogger("compiler")
+
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "6.5"))
+
+DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
+REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM",
+           "CARD_TESTING", "DORMANT_REACTIVATION", "NONE"}
+OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
+
+_cache = {}          # rule text -> compiled body (when/decision/reason/freeze/stop)
+_client = None
+
+PROMPT = r"""You translate ONE fraud rule, written in English by a bank's risk desk, into an exact JSON rule.
+
+Output ONLY a JSON object:
+{"when": <condition>, "decision": "APPROVE"|"HOLD"|"DECLINE",
+ "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE",
+ "freeze": true|false, "stop": true|false}
+
+condition = {"fact": <keyword>, "op": <operator>, "value": <value>}
+          | {"all": [condition, ...]} | {"any": [condition, ...]} | {"not": condition}
+
+OPERATORS
+- eq / neq: "is"/"equals" / "is not equal to", "is something other than". value has the same JSON type as the fact.
+- gte: "X or more", "at least X". lte: "X or less", "no more than X". gt: "more than X". lt: "less than X".
+- in: "is one of [..]" (also for one element). not_in: "is none of [..]".
+- contains_any: "contains any of these, ignoring case: ..." value = array of strings.
+- is_missing: "is missing or null". value = null.
+- "it is not the case that ..." -> {"not": ...} over the whole group it covers.
+- "both A and B", "all of these", "three things come together" -> all. "either A or B", "any one of these" -> any.
+- "one of an empty list of values, which is never true" -> {"fact": ..., "op": "in", "value": []}.
+  "all of an empty list of conditions are met, which is always true" -> {"all": []}; "any one of an empty list" -> {"any": []}.
+
+VALUES
+- Numbers are whole numbers exactly as written (no units). Quoted text values are copied exactly (case, spaces, Bangla kept).
+- Booleans true/false, null is null. "the number 1" -> 1, "the string \"7000\"" -> "7000" (keep the stated type even if it differs from the fact's type).
+- Plain-word enums map to the exact code: rails NPSB, BEFTN, RTGS, INTERNAL ("sent by RTGS" -> event.rail eq "RTGS");
+  segments STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL ("elderly customers" -> "ELDERLY");
+  age bands "18-25","26-35","36-45","46-59","60+" ("aged 60 or more" -> "60+"); entry modes ONLINE, POS; verdicts FRAUD, LEGIT;
+  event types LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY,
+  SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT.
+
+OUTCOME
+- "approve it" APPROVE, "hold it (for the analysts)" HOLD, "decline it" DECLINE.
+- reason: "as an account takeover", "as mule activity", "as a social engineering scam", "as card testing",
+  "as a dormant reactivation"; "with no fraud reason" -> NONE.
+- "and freeze the account" -> freeze true, otherwise false.
+- "don't check any further rules" -> stop true; "keep checking the rest" -> stop false.
+
+STRICT RULES
+- Encode every part of the condition and nothing else. Never add a condition that is not said
+  (e.g. "it's a transfer to a payee they have never paid before" is just counterparty.is_new eq true; do NOT add event.type).
+- Pick the ONE keyword whose meaning fits exactly, including the window length, the key (same account / customer /
+  card / device / payee) and whether the current event counts.
+- If the text mentions something no keyword defines (e.g. a risk score, a window not listed), still write a leaf with a
+  descriptive made-up fact name such as "undefined.risk_score"; it will read as missing.
+
+KEYWORDS
+Event fields (of the current event): event.type, event.amount, event.account_id, event.customer.id,
+event.customer.segment, event.customer.age_band, event.customer.account_age_days (days since account opened),
+event.customer.last_active_days (days since last active before tonight), event.customer.avg_monthly_out,
+event.customer.home_geo (usual city), event.geo (where this event was made), event.device_id, event.rail, event.memo
+(free text the customer wrote), event.counterparty.account_id, event.counterparty.bank, event.counterparty.name,
+event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category,
+event.merchant.country, event.entry_mode, event.biller_category, event.source (who paid the salary),
+event.source_country (remittance origin), event.success (login worked), event.old_device_id, event.new_device_id,
+event.method (password reset method), event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name,
+event.ref_seq, event.verdict.
+
+Built-in facts:
+- account.balance: what the customer could still spend from the account just before this event.
+- txn.hour: hour (0-23) of a Dhaka clock when the event happened.
+- txn.geo_is_home: whether the event's place is exactly the customer's usual city/home.
+- txn.amount_pct_of_monthly_avg: amount as a whole percentage of the customer's average monthly outgoing amount.
+- counterparty.is_new: transfer to a payee this customer has never paid before.
+- counterparty.first_seen_days: how many days ago the customer first paid this payee.
+- counterparty.confirmed_fraud: the bank's analysts have confirmed this payee as a fraudster.
+- counterparty.mins_since_beneficiary_add: minutes since this customer last added this payee as a beneficiary.
+
+Features ("outgoing payments" always means transfers, MFS cash-outs, card payments and bill payments; "earlier"/"before
+this one" means the current event does not count unless stated; windows include both ends):
+- f.agents_90m: number of different MFS agents among MFS cash-outs of the same account in the 90 minutes before, current event also counts.
+- f.bills_20m: number of bill payments of the same account in the 20 minutes before.
+- f.card_30m: number of card payments with the same card in the 30 minutes before.
+- f.card_cnt_5m: number of card payments with the same card in the 5 minutes before.
+- f.card_count_10m: number of card payments with the same card in the 10 minutes before.
+- f.card_txn_15m: number of card payments with the same card in the 15 minutes before.
+- f.card_max_120m: largest card payment amount on the same card in the 120 minutes before, current event also counts.
+- f.card_max_30m: largest earlier card payment amount on the same card in the 30 minutes before.
+- f.small_card_10m: number of card payments of 100 Taka or less on the same card in the 10 minutes before.
+- f.cash_count_60m: number of MFS cash-outs by the same customer in the 60 minutes before.
+- f.cash_max_45m: largest MFS cash-out amount of the same account in the 45 minutes before.
+- f.cashouts_10m: number of MFS cash-outs of the same account in the 10 minutes before.
+- f.cp_senders_30m: number of different sending accounts among transfers to the same payee in the 30 minutes before, current event also counts.
+- f.senders_15m: number of different sending accounts among transfers to the same payee in the 15 minutes before, current event also counts.
+- f.senders_to_cp_60m: number of different sending accounts among transfers to the same payee in the 60 minutes before, current event also counts.
+- f.payers_60m: number of different sending accounts among earlier transfers to the same payee in the 60 minutes before (current does not count).
+- f.cust_amt_60m: total amount of transfers and logins of the same customer in the 60 minutes before.
+- f.dev_big_60m: number of transfers or MFS cash-outs of 10000 Taka or more from the same device in the 60 minutes before.
+- f.dev_fail_30m: number of failed logins on the same device in the 30 minutes before.
+- f.dev_people_60m: number of different customers among logins or transfers on the same device in the 60 minutes before.
+- f.devices_60m: number of different devices among logins of the same customer in the 60 minutes before.
+- f.failed_25m: number of failed logins of the same customer in the 25 minutes before.
+- f.failed_logins_20m / f.failed_logins_30m / f.failed_logins_45m / f.failed_logins_60m: failed logins of the same customer in the N minutes before (only N = 20, 30, 45, 60).
+- f.last_memo: memo of the customer's latest earlier transfer from the same account.
+- f.last_out_memo: memo of the latest earlier transfer or MFS cash-out from the same account.
+- f.last_reset_method: method of the customer's latest earlier password reset.
+- f.mins_since_device_change: minutes since the customer's latest device change.
+- f.mins_since_fail: minutes since the customer's latest failed login.
+- f.mins_since_login: minutes since the customer's latest successful login.
+- f.mins_since_out: minutes since the account's latest outgoing payment.
+- f.mins_since_reset: minutes since the customer's latest password reset.
+- f.mins_since_sim_swap: minutes since the customer's latest SIM swap ("SIM was swapped 60 minutes ago or less" -> lte 60).
+- f.new_device: the new device of the customer's latest device change.
+- f.out_cnt_60m: number of outgoing payments from the same account in the 60 minutes before.
+- f.out_count_10m / f.out_count_15m / f.out_count_20m / f.out_count_25m / f.out_count_30m: number of outgoing payments from the same account in the N minutes before.
+- f.out_new_sum_90m: total amount of earlier transfers from the same account to payees never paid before, in the 90 minutes before.
+- f.out_sum_15m / f.out_sum_30m / f.out_sum_60m / f.out_sum_90m: total amount of outgoing payments from the same account in the N minutes before (current not counted).
+- f.out_sum_30m_inc: total amount of outgoing payments from the same account in the 30 minutes before, current event also counts.
+- f.tr_max_60m: largest earlier transfer amount from the same account in the 60 minutes before.
+
+EXAMPLE
+Text: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
+Output: {"when": {"all": [{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}, {"fact": "counterparty.is_new", "op": "eq", "value": true}, {"any": [{"fact": "event.amount", "op": "gte", "value": 50000}, {"fact": "f.out_count_10m", "op": "gte", "value": 1}]}]}, "decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": true, "stop": true}
+
+Text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+Output: {"when": {"all": [{"fact": "f.failed_logins_45m", "op": "gte", "value": 2}, {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}]}, "decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": false, "stop": false}
+
+Now translate this rule text:
+"""
+
+
+class CompileError(Exception):
+    pass
+
+
+def _check_cond(c, depth=0):
+    if not isinstance(c, dict) or depth > 12:
+        raise CompileError("bad condition")
+    if "all" in c or "any" in c:
+        kids = c.get("all", c.get("any"))
+        if not isinstance(kids, list):
+            raise CompileError("all/any needs a list")
+        for k in kids:
+            _check_cond(k, depth + 1)
+    elif "not" in c:
+        _check_cond(c["not"], depth + 1)
+    else:
+        if not isinstance(c.get("fact"), str) or c.get("op") not in OPS:
+            raise CompileError("bad leaf")
+        if c["op"] in ("in", "not_in", "contains_any") and not isinstance(c.get("value"), list):
+            raise CompileError("list operator needs a list")
+
+
+def _check(body):
+    if not isinstance(body, dict):
+        raise CompileError("not an object")
+    _check_cond(body.get("when"))
+    if body.get("decision") not in DECISIONS or body.get("reason") not in REASONS:
+        raise CompileError("bad outcome")
+    if not isinstance(body.get("stop"), bool):
+        raise CompileError("bad stop")
+    return {"when": body["when"], "decision": body["decision"], "reason": body["reason"],
+            "freeze": bool(body.get("freeze")) and body["decision"] == "DECLINE",
+            "stop": body["stop"]}
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        from google import genai
+        _client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    return _client
+
+
+async def _compile_text(text):
+    if text in _cache:
+        return _cache[text]
+    client = _get_client()
+    resp = await client.aio.models.generate_content(
+        model=MODEL,
+        contents=PROMPT + json.dumps(text, ensure_ascii=False),
+        config={"response_mime_type": "application/json", "temperature": 0},
+    )
+    body = _check(json.loads(resp.text))
+    _cache[text] = body
+    return body
+
+
+async def compile_ruleset(ruleset):
+    """Return the compiled ruleset or raise CompileError."""
+    enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
+    try:
+        bodies = await asyncio.wait_for(
+            asyncio.gather(*(_compile_text(r["text"]) for r in enabled)), TIMEOUT_S)
+    except CompileError:
+        raise
+    except Exception as e:  # timeout, network, bad JSON
+        log.warning("compile failed: %r", e)
+        raise CompileError(str(e))
+    rules = [dict(id=r["id"], priority=r["priority"], **b) for r, b in zip(enabled, bodies)]
+    return {"version": ruleset.get("version"), "default": ruleset["default"], "rules": rules}
