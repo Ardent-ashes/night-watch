@@ -41,11 +41,16 @@ async def health():
     return {"status": "ok"}
 
 
+def _reject_constant(name):
+    """NaN, Infinity and -Infinity are not valid JSON (Python accepts them by default)."""
+    raise ValueError(name)
+
+
 @app.post("/decide")
 async def decide(request: Request):
     raw = await request.body()
     try:
-        ev = json.loads(raw)
+        ev = json.loads(raw, parse_constant=_reject_constant)
     except (ValueError, UnicodeDecodeError):
         return error(400, "MALFORMED_JSON")
 

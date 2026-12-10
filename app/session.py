@@ -100,8 +100,12 @@ class Night:
                 return
             self.timer = None
             if self.next == slot and slot not in self.pending and self.pending:
-                self.given_up.add(slot)
-                self.next += 1
+                # Give up every missing seq before the first waiting event at once,
+                # so a run of lost events costs one gap timeout, not one per event.
+                first = min(self.pending)
+                while self.next < first:
+                    self.given_up.add(self.next)
+                    self.next += 1
             await self._drain()
 
     # ---- processing ----------------------------------------------------------

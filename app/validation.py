@@ -22,11 +22,12 @@ VERDICTS = {"FRAUD", "LEGIT"}
 
 # Field kinds used below.
 STR, INT, POS_INT, BOOL, TS = "str", "int", "pos_int", "bool", "ts"
+NONNEG = "nonneg_int"   # 0 or more: a count of days, an amount that can be 0
 
 CUSTOMER = {
     "id": STR, "segment": ("enum", SEGMENTS), "age_band": ("enum", AGE_BANDS),
-    "account_age_days": INT, "last_active_days": INT,
-    "avg_monthly_out": INT, "home_geo": STR,
+    "account_age_days": NONNEG, "last_active_days": NONNEG,
+    "avg_monthly_out": NONNEG, "home_geo": STR,
 }
 COUNTERPARTY = {"account_id": STR, "bank": STR, "name": STR, "first_seen": "date_or_null"}
 BENEFICIARY = {"account_id": STR, "bank": STR, "name": STR}
@@ -34,7 +35,7 @@ MERCHANT = {"id": STR, "category": STR, "country": STR}
 
 # Required fields of each event type, besides the envelope.
 TYPES = {
-    "ANALYST_VERDICT": {"ref_seq": INT, "verdict": ("enum", VERDICTS)},
+    "ANALYST_VERDICT": {"ref_seq": POS_INT, "verdict": ("enum", VERDICTS)},
     "BENEFICIARY_ADD": {"customer": CUSTOMER, "beneficiary": BENEFICIARY},
     "BILL_PAY": {"customer": CUSTOMER, "account_id": STR, "amount": POS_INT, "biller_category": STR},
     "CARD_TXN": {"customer": CUSTOMER, "account_id": STR, "amount": POS_INT, "card_id": STR,
@@ -54,8 +55,8 @@ TYPES = {
                  "device_id": STR, "geo": STR, "counterparty": COUNTERPARTY, "memo": "opt_str"},
 }
 
-CONFIG = {"night_start": TS, "night_end": TS, "hold_capacity_per_hour": INT,
-          "gap_timeout_ms": INT, "accounts": "accounts", "rules": "object"}
+CONFIG = {"night_start": TS, "night_end": TS, "hold_capacity_per_hour": NONNEG,
+          "gap_timeout_ms": POS_INT, "accounts": "accounts", "rules": "object"}
 ACCOUNT = {"account_id": STR, "customer_id": STR, "balance": INT}
 
 
@@ -126,6 +127,9 @@ def _invalid(obj, spec):
                 return True
         elif kind == POS_INT:
             if not is_int(v) or v <= 0:
+                return True
+        elif kind == NONNEG:
+            if not is_int(v) or v < 0:
                 return True
         elif kind == BOOL:
             if not isinstance(v, bool):

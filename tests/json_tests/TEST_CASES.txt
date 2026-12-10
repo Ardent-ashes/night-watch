@@ -1,0 +1,630 @@
+NIGHT WATCH - TEST CASES (easy -> hard, plus corner cases)
+=========================================================
+
+Built from: Night_Watch_Problem_Statement.pdf, Night_Watch_Rule_Language.pdf,
+Night_Watch_Night_0.json, and the code in pek/night-watch/app.
+
+HOW TO RUN
+----------
+  cd pek/night-watch
+  .venv/Scripts/python.exe tests/hard_cases.py                 # ~400 offline checks, no LLM, ~15 s
+  .venv/Scripts/python.exe tests/hard_cases.py VAL LED         # only some groups
+  .venv/Scripts/python.exe tests/offline_night0.py ../../Night_Watch_Night_0.json
+  GEMINI_API_KEY=... .venv/Scripts/python.exe tests/compiler_cases.py   # 60 English->rule cases (real LLM)
+
+  Groups: VAL (validation) ENG (operators) RUL (rule engine) LED (ledger) FEA / FEA2 (features)
+          ORD (ordering, gaps, duplicates) CMP (422) ISO (isolation + concurrency)
+
+LABELS
+------
+  SPEC  the documents say exactly what the answer is.
+  GAP   the documents do not say it clearly. The "expected" column is the most likely
+        reading; the other reading is given. Decide as a team, then keep it consistent.
+  RISK  timing / robustness. Not graded directly, but a timeout fails every check of that event.
+  Difficulty: E = easy, M = medium, H = hard / trap.
+
+Common setup (unless a case says otherwise)
+  Night starts 2026-12-10 22:00:00+06:00. "T+m" = m minutes after 22:00.
+  Account A-k belongs to customer C-k. Customer profile: SALARIED, 26-35, avg_monthly_out 20000,
+  home_geo "Dhaka". Default ruleset: no rules, default APPROVE/NONE. Hold capacity 5/h.
+  Plain ACK = {"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}
+
+
+=====================================================================================
+1. HTTP AND VALIDATION  (group VAL)   - Problem Statement 5, 7, 8.4
+=====================================================================================
+Base event: a valid TRANSFER (seq 2, A-1, 100 Taka, NPSB, counterparty X-1 first_seen null),
+then exactly ONE thing is changed. Every invalid event must change no state and must NOT
+take its seq's turn.
+
+ID    Diff Kind Change                                              Expected
+H01   E    SPEC GET /health                                          200 {"status":"ok"}
+V00   E    SPEC valid SESSION_START                                  200 plain ACK
+V01   E    SPEC body "{bad"                                          400 MALFORMED_JSON
+V02   E    SPEC body "[]" (array)                                    400 MALFORMED_JSON
+V03   E    SPEC body "null"                                          400 MALFORMED_JSON
+V04   E    SPEC empty body                                           400 MALFORMED_JSON
+V05   E    SPEC body is a JSON string                                400 MALFORMED_JSON
+V06   M    SPEC valid object followed by garbage                     400 MALFORMED_JSON
+V07   M    SPEC bytes that are not UTF-8                             400 MALFORMED_JSON
+V08   E    SPEC body "42"                                            400 MALFORMED_JSON
+V09   H    SPEC "amount": NaN  (Python json accepts NaN!)            400 MALFORMED_JSON
+V10   H    SPEC "amount": Infinity                                   400 MALFORMED_JSON
+V11   E    SPEC session_id absent                                    400 MISSING_FIELD
+V12   E    SPEC session_id null                                      400 MISSING_FIELD
+V13   E    SPEC seq absent                                           400 MISSING_FIELD
+V14   E    SPEC type absent                                          400 MISSING_FIELD
+V15   E    SPEC ts absent                                            400 MISSING_FIELD
+V16   E    SPEC received_at absent                                   400 MISSING_FIELD
+V17   E    SPEC received_at null                                     400 MISSING_FIELD
+V18   E    SPEC type "WIRE"                                          400 UNKNOWN_TYPE
+V19   M    SPEC type "transfer" (lower case)                         400 UNKNOWN_TYPE
+V20   H    GAP  type 5 (a number)                                    UNKNOWN_TYPE (or INVALID_FIELD)
+V21   E    SPEC session_id 123                                       400 INVALID_FIELD
+V22   E    SPEC seq "2"                                              400 INVALID_FIELD
+V23   M    SPEC seq 0                                                400 INVALID_FIELD
+V24   M    SPEC seq -3                                               400 INVALID_FIELD
+V25   M    SPEC seq 2.5                                              400 INVALID_FIELD
+V26   H    SPEC seq true (bool is not a number)                      400 INVALID_FIELD
+V27   M    SPEC ts "2026-12-10T22:01:00Z"                            400 INVALID_FIELD
+V28   M    SPEC ts with a space instead of T                         400 INVALID_FIELD
+V29   M    SPEC ts with milliseconds                                 400 INVALID_FIELD
+V30   H    SPEC ts 2026-02-30 (impossible date)                      400 INVALID_FIELD
+V31   H    GAP  ts hour 24 "T24:00:00" (Python accepts it)           400 INVALID_FIELD
+V32   E    SPEC ts a number                                          400 INVALID_FIELD
+V33   M    SPEC ts with +05:00 offset                                400 INVALID_FIELD
+V34   E    SPEC received_at "yesterday"                              400 INVALID_FIELD
+V35   M    SPEC ts without seconds                                   400 INVALID_FIELD
+V36   E    SPEC amount absent                                        400 MISSING_FIELD
+V37   E    SPEC amount null                                          400 MISSING_FIELD
+V38   E    SPEC amount 0                                             400 INVALID_FIELD
+V39   E    SPEC amount -500                                          400 INVALID_FIELD
+V40   E    SPEC amount 10.5                                          400 INVALID_FIELD
+V41   E    SPEC amount "100"                                         400 INVALID_FIELD
+V42   H    SPEC amount true                                          400 INVALID_FIELD
+V43   H    GAP  amount 100.0                                         INVALID_FIELD (could be read as 100)
+V44   E    SPEC rail "SWIFT"                                         400 INVALID_FIELD
+V45   M    SPEC rail "npsb"                                          400 INVALID_FIELD
+V46   E    SPEC rail null                                            400 MISSING_FIELD
+V47   E    SPEC account_id absent                                    400 MISSING_FIELD
+V48   E    SPEC account_id 7                                         400 INVALID_FIELD
+V49   E    SPEC device_id absent (transfer)                          400 MISSING_FIELD
+V50   E    SPEC geo 5                                                400 INVALID_FIELD
+V51   M    SPEC memo 12                                              400 INVALID_FIELD
+V52   M    SPEC memo ["a"]                                           400 INVALID_FIELD
+V53   E    SPEC customer absent                                      400 MISSING_FIELD
+V54   M    SPEC customer "C-1" (string)                              400 INVALID_FIELD
+V55   E    SPEC customer.segment "VIP"                               400 INVALID_FIELD
+V56   M    SPEC customer.segment "elderly"                           400 INVALID_FIELD
+V57   M    SPEC customer.age_band "60 +"                             400 INVALID_FIELD
+V58   M    SPEC customer.home_geo absent (nested)                    400 MISSING_FIELD
+V59   M    SPEC customer.id null (nested)                            400 MISSING_FIELD
+V60   M    SPEC customer.avg_monthly_out "1000"                      400 INVALID_FIELD
+V61   H    GAP  customer.avg_monthly_out -1                          INVALID_FIELD ("impossible value")
+V62   H    GAP  customer.account_age_days -1                         INVALID_FIELD
+V63   M    SPEC customer.last_active_days 2.5                        400 INVALID_FIELD
+V64   E    SPEC counterparty absent                                  400 MISSING_FIELD
+V65   H    SPEC counterparty.first_seen KEY absent (key required)    400 MISSING_FIELD
+V66   M    SPEC first_seen "2026-13-01"                              400 INVALID_FIELD
+V67   M    SPEC first_seen "10-12-2026"                              400 INVALID_FIELD
+V68   M    SPEC first_seen 20261201                                  400 INVALID_FIELD
+V69   H    SPEC first_seen is a full timestamp, not a date           400 INVALID_FIELD
+V70   E    SPEC counterparty.account_id 7                            400 INVALID_FIELD
+V71   E    SPEC counterparty.name absent                             400 MISSING_FIELD
+V72   E    SPEC counterparty.bank null                               400 MISSING_FIELD
+V73   E    SPEC account_id "A-404" (not in config)                   400 UNKNOWN_ACCOUNT
+V74   M    SPEC INTERNAL transfer to "A-404"                         400 UNKNOWN_ACCOUNT
+V75   M    SPEC SALARY_CREDIT into "A-404"                           400 UNKNOWN_ACCOUNT
+V76   E    SPEC session never started                                400 UNKNOWN_SESSION
+V77   E    SPEC LOGIN success "true"                                 400 INVALID_FIELD
+V78   E    SPEC LOGIN success null                                   400 MISSING_FIELD
+V79   H    SPEC LOGIN success 1                                      400 INVALID_FIELD
+V80   E    SPEC LOGIN geo absent                                     400 MISSING_FIELD
+V81   E    SPEC CARD_TXN entry_mode "CHIP"                           400 INVALID_FIELD
+V82   M    SPEC CARD_TXN entry_mode "online"                         400 INVALID_FIELD
+V83   E    SPEC CARD_TXN merchant absent                             400 MISSING_FIELD
+V84   M    SPEC merchant.country absent                              400 MISSING_FIELD
+V85   E    SPEC card_id absent                                       400 MISSING_FIELD
+V86   E    SPEC MFS agent_id absent                                  400 MISSING_FIELD
+V87   E    SPEC MFS geo absent                                       400 MISSING_FIELD
+V88   E    SPEC BILL_PAY biller_category absent                      400 MISSING_FIELD
+V89   E    SPEC BILL_PAY amount -1                                   400 INVALID_FIELD
+V90   E    SPEC verdict "MAYBE"                                      400 INVALID_FIELD
+V91   M    SPEC verdict "fraud"                                      400 INVALID_FIELD
+V92   E    SPEC ref_seq "1"                                          400 INVALID_FIELD
+V93   E    SPEC ref_seq absent                                       400 MISSING_FIELD
+V94   H    GAP  ref_seq 0                                            INVALID_FIELD (or ACK with no effect)
+V95   E    SPEC PASSWORD_RESET method absent                         400 MISSING_FIELD
+V96   E    SPEC PASSWORD_RESET device_id null                        400 MISSING_FIELD
+V97   E    SPEC DEVICE_CHANGE new_device_id absent                   400 MISSING_FIELD
+V98   E    SPEC DEVICE_CHANGE old_device_id 3                        400 INVALID_FIELD
+V99   M    SPEC beneficiary.bank absent                              400 MISSING_FIELD
+V100  E    SPEC beneficiary absent                                   400 MISSING_FIELD
+V101  E    SPEC SALARY_CREDIT source absent                          400 MISSING_FIELD
+V102  E    SPEC REMITTANCE_IN source_country absent                  400 MISSING_FIELD
+V103  E    SPEC REMITTANCE_IN amount 0                               400 INVALID_FIELD
+V104  E    SPEC RULES_UPDATE rules absent                            400 MISSING_FIELD
+V105  M    SPEC RULES_UPDATE rules [] (array)                        400 INVALID_FIELD
+V106  E    SPEC SIM_SWAP customer absent                             400 MISSING_FIELD
+V107  M    SPEC SIM_SWAP customer.segment null                       400 MISSING_FIELD
+V108  E    SPEC SESSION_START config absent                          400 MISSING_FIELD
+V109  E    SPEC config.accounts absent                               400 MISSING_FIELD
+V110  E    SPEC config.rules absent                                  400 MISSING_FIELD
+V111  M    SPEC config.gap_timeout_ms "1500"                         400 INVALID_FIELD
+V112  M    SPEC config.hold_capacity_per_hour null                   400 MISSING_FIELD
+V113  M    SPEC config.night_start "10 Dec"                          400 INVALID_FIELD
+V114  M    SPEC config.accounts is an object                         400 INVALID_FIELD
+V115  H    GAP  hold_capacity_per_hour -1                            INVALID_FIELD
+V116  H    GAP  gap_timeout_ms 0                                     INVALID_FIELD
+V117  M    SPEC account balance "5"                                  400 INVALID_FIELD
+V118  M    SPEC account without balance                              400 MISSING_FIELD
+V1xxb H    SPEC after any invalid SESSION_START, an event for that
+                session id                                           400 UNKNOWN_SESSION (night not created)
+V119  H    SPEC after ALL the 400s above, a valid seq 2 transfer     200 APPROVE, balance 99900
+                (nothing was stored, seq 2 still free)
+Valid variants (must be accepted):
+V120  E    memo absent                                               200 APPROVE
+V121  E    memo null                                                 200 APPROVE
+V122  M    memo ""                                                   200 APPROVE
+V123  M    Bangla/Banglish memo "টাকা পাঠাও bhai urgent"              200 APPROVE
+V124  M    unknown extra fields (top level and inside customer)      200 APPROVE (ignored)
+V125  M    PASSWORD_RESET method "BIOMETRIC_FACE" (open string)      200 ACK
+V126  H    amount 10^15 (more than 32 bits)                          200 DECLINE INSUFFICIENT_FUNDS,
+                                                                     matched [], actions [], balance unchanged
+V127  H    GAP  NPSB transfer to "A-404"                             200 (only INTERNAL payees are checked)
+V128  M    avg_monthly_out 0                                         200 (allowed: "Can be 0")
+V129  E    SESSION_END with extra field                              200 ACK
+
+
+=====================================================================================
+2. OPERATORS AND CONDITIONS  (group ENG)   - Rule Language 1.3, 1.4
+=====================================================================================
+compare(fact, op, value). M = the fact is missing.
+E01  eq 5 vs 5                         true      E25  in [] (empty)                     false
+E02  eq 5 vs "5"                       false     E26  not_in [] (empty)                 true
+E03  eq true vs 1                      false     E27  not_in on missing                 FALSE (trap)
+E04  eq 1 vs true                      false     E28  1 not_in [true, "1"]               true
+E05  eq "Dhaka" vs "dhaka"             false     E29  true in [1]                       false
+E06  eq "Dhaka" vs " Dhaka"            false     E30  "RTGS" in ["RTGS"]                true
+E07  eq on missing                     false     E31  contains_any ignores case          true
+E08  eq "x" vs null                    false     E32  NFC: decomposed fact, composed value true
+E09  neq 5 vs 6                        true      E33  NFC: composed fact, decomposed value true
+E10  neq on missing                    FALSE     E34  contains_any []                   false
+E11  neq 5 vs "6" (type mismatch)      FALSE     E35  contains_any [""] on "abc"        true
+E12  neq true vs 0                     FALSE     E36  contains_any [""] on ""           true
+E13  50000 gte 50000                   true      E37  contains_any on a number          false
+E14  50000 gt 50000                    false     E38  contains_any on missing           false
+E15  60 lte 60                         true      E39  Bangla substring "টাকা"            true
+E16  60 lt 60                          false     E40  "investment" contains "invest"    true (substring)
+E17  "7000" gt 6000                    false     E41  "cashback" contains "cash back"   false (spaces kept)
+E18  true gte 0                        false     E42  is_missing on missing             true
+E19  1 gte true                        false     E43  is_missing on ""                  false
+E20  missing lt 5                      false     E44  is_missing on false               false
+E21  -6 lte -5                         true      E45  is_missing on 0                   false
+E22  2^40 gt 2^33                      true      E46  is_missing ignores its value       true
+E23  "1" in [1, "1"]                   true      E47  true eq true                      true
+E24  1 in ["1", true]                  false     E48  "NPSB" neq "RTGS"                 true
+Conditions:
+E49  {"all": []}                         true    E57  f.risk_score (not in table) is_missing  true
+E50  {"any": []}                         false   E58  f.out_count_45m (no such window) gte 0  false
+E51  not(all [])                         false   E59  5-level nesting, false case
+E52  not(any [])                         true    E60  5-level nesting, true case
+E53  not(memo eq "x"), memo null         TRUE    E61  event.customer.segment in ["ELDERLY"]   true
+E54  not(memo neq "x"), memo null        TRUE    E62  "event.customer" (a block) is_missing   true
+E55  event.memo null -> is_missing       true    E63  event.received_at is_missing            true
+E56  first_seen null eq null             false   E64  GAP event.seq is_missing (not in table) true
+
+
+=====================================================================================
+3. RULE ENGINE END TO END  (group RUL)   - Rule Language 1.2, Problem Statement 8.2, 10.2
+=====================================================================================
+R01 H  Seven matching non-stop APPROVE rules with ids R-b, R-a, R-10, R-9, R-B (prio 5),
+       R-z (prio -1), R-0 (prio 100).
+       -> matched_rules ["R-z","R-10","R-9","R-B","R-a","R-b","R-0"]
+       (lower priority first; ties by id in CODE-POINT order: digits < upper case < lower case,
+        so "R-10" < "R-9" - not natural number order)
+R02 M  R-1 APPROVE stop=true (amount>=1000) prio 1, R-2 DECLINE+freeze (out_count_10m>=0) prio 2.
+       Transfer 5000 -> APPROVE ["NONE"], matched ["R-1"], actions [], balance 95000,
+       facts still contain f.out_count_10m = 0 (R-2 is enabled even though not evaluated).
+R03 M  Transfer 500 (R-1 stop rule does not match) -> R-2: DECLINE MULE_ACTIVITY, FREEZE A-1.
+R04 E  Card 1 Taka afterwards -> DECLINE ["ACCOUNT_FROZEN"], matched [], actions [].
+R05 E  Remittance into the frozen account -> APPROVE, credited (95700).
+R06 M  Transfer 90000 from frozen account -> ACCOUNT_FROZEN (not INSUFFICIENT_FUNDS, not a rule).
+R07 M  DECLINE rule without freeze -> actions []; disabled rule's facts and event.* not in facts.
+R08 M  Account is NOT frozen after a non-freeze DECLINE (next event reaches the rules).
+R09 H  Rule "not(counterparty.is_new eq true)" on a CARD_TXN: is_new is missing -> leaf false ->
+       NOT makes it TRUE -> rule matches. facts["counterparty.is_new"] = null.
+R10 M  Same rule on a new-payee transfer -> no match -> default.
+R11 M  Disabled rule never matches and its facts are not echoed.
+R12 M  No rules, default HOLD/NONE -> HOLD ["NONE"], matched [], money reserved.
+R13 H  Second default HOLD in the hour with capacity 1 -> APPROVE ["HOLD_CAPACITY_EXCEEDED"].
+R14 M  Default DECLINE/CARD_TESTING -> DECLINE ["CARD_TESTING"], actions [] (default never freezes).
+R15 M  ...and the account is still usable.
+R16 H  Rule "f.risk_score is_missing" matches (undefined keyword = missing);
+       rule "f.out_count_45m gte 0" never matches.
+R17 M  Matched APPROVE rule beats a DECLINE default: APPROVE ["NONE"], matched ["R-OK"].
+R18 E  No match -> default DECLINE MULE_ACTIVITY, actions [].
+R19 H  memo ABSENT, rule memo contains_any ["", "x"] -> false (missing).
+R20 H  memo "" -> contains_any [""] -> TRUE.
+R21 M  event.merchant.country on a TRANSFER is missing -> not_in ["BD"] is FALSE.
+R22 E  Card with merchant country "IN" -> not_in ["BD"] true -> DECLINE CARD_TESTING.
+R23 E  "aged 60 or more" = age_band "60+" -> rule matches for that customer.
+R24 E  facts never contain event.* keys.
+R25 M  Stop rule first; facts contain facts of the later rule (f.tr_max_60m = null because no
+       earlier transfer) but not of the disabled rule (txn.hour).
+
+GAP - several matched non-stop rules (the documents never say how they combine)
+   Expected below = "most severe decision wins (DECLINE > HOLD > APPROVE); reason_codes = reasons
+   of the matched rules in evaluation order, without duplicates, without NONE if a real reason
+   exists". Alternative readings: first matched rule decides; or keep duplicates / keep NONE.
+G01 H  HOLD/SOCIAL + DECLINE/MULE + APPROVE/NONE all match ->
+       DECLINE, ["SOCIAL_ENGINEERING_SCAM","MULE_ACTIVITY"], matched all three, actions [].
+G02 H  ...plus a second HOLD/SOCIAL -> reasons unchanged (no duplicate).
+G03 H  ...plus DECLINE/ACCOUNT_TAKEOVER with freeze -> FREEZE action
+       (spec: final is DECLINE and ANY matched DECLINE rule has freeze).
+G04 H  APPROVE/NONE + HOLD/ATO -> HOLD ["ACCOUNT_TAKEOVER"].
+
+
+=====================================================================================
+4. LEDGER AND PIPELINE  (group LED)   - Problem Statement 10
+=====================================================================================
+Night L: A-1 = 10000, A-2 = 0, capacity 2/h. Rules:
+  R-F prio 5  confirmed_fraud eq true     -> DECLINE SOCIAL, stop
+  R-D prio 10 amount >= 9000              -> DECLINE MULE, freeze, stop
+  R-H prio 20 amount >= 3000              -> HOLD SOCIAL
+seq time   event                                   expected
+2   T+1    TRANSFER 3000 -> X-7                    HOLD, bal 7000 (hold #1 of hour 22)          L01
+3   T+2    TRANSFER 2000                           APPROVE [NONE], bal 5000                      L02
+4   T+3    INTERNAL 3000 -> A-2                    HOLD, bal 2000, A-2 NOT credited (hold #2)   L03
+5   T+4    SALARY 20000                            APPROVE, bal 22000                            L04
+6   T+5    TRANSFER 3000 -> X-9                    APPROVE [HOLD_CAPACITY_EXCEEDED],
+                                                   matched [R-H], bal 19000                      L05
+7   T+6    VERDICT ref 4 LEGIT                     ACK; A-2 += 3000                              L06
+8   T+7    VERDICT ref 2 FRAUD                     ACK; A-1 += 3000 (22000); X-7 confirmed fraud L07
+9   T+8    VERDICT ref 2 LEGIT                     ACK; nothing (already resolved)               L08
+10  T+9    VERDICT ref 6 FRAUD                     ACK; no money (seq 6 was APPROVE);
+                                                   X-9 confirmed fraud anyway                    L09
+11  T+10   A-2 TRANSFER 3000                       APPROVE [HOLD_CAPACITY_EXCEEDED], bal 0       L10
+12  T+60   TRANSFER 3000 -> X-9 (23:00)            DECLINE [SOCIAL] by R-F, bal 22000,
+                                                   facts confirmed_fraud true                    L11
+13  T+61   TRANSFER 3000 -> X-7                    DECLINE by R-F                                L12
+14  T+62   TRANSFER 3000 -> X-2                    HOLD (new hour: capacity is fresh), bal 19000 L13
+15  T+63   TRANSFER 9500                           DECLINE MULE + FREEZE A-1, bal 19000          L14
+16  T+64   BILL 10                                 DECLINE [ACCOUNT_FROZEN], bal 19000           L15
+17  T+65   REMITTANCE 500                          APPROVE, bal 19500 (credited although frozen) L16
+18  T+66   VERDICT ref 14 FRAUD                    ACK; hold released even though frozen         L17
+19  T+67   TRANSFER 1                              DECLINE FROZEN, bal 22500                     L18
+20  T+68   VERDICT ref 99 (future seq)             ACK, no effect                                L19
+21  T+69   VERDICT ref 17 (money-in event)         ACK, no effect                                L20
+22  T+70   MFS 5                                   DECLINE FROZEN, bal 22500                     L21
+
+Funds (A-1 = 1000, rule amount>=5000 -> DECLINE+freeze):
+L22 E  transfer 1000 = whole balance       -> APPROVE, balance 0
+L23 E  transfer 1                          -> DECLINE INSUFFICIENT_FUNDS, matched [], actions [], bal 0
+L24 H  transfer 5000 (rule would freeze)   -> INSUFFICIENT_FUNDS first, NO freeze
+L25 H  next card 1                         -> INSUFFICIENT_FUNDS (proves not frozen)
+L26 E  salary 6000                         -> bal 6000
+L27 M  transfer 5000                       -> DECLINE + FREEZE
+L28 H  transfer 999999 while frozen        -> ACCOUNT_FROZEN (frozen is checked before funds)
+
+Holds, account.balance, hour boundary (A-1 = 1000, cap 1/h, rules HOLD amount>=100 and APPROVE
+balance>=0, both non-stop -> HOLD per GAP G04):
+L29 M  T 22:59:59 transfer 600   -> HOLD, bal 400, facts account.balance = 1000
+L30 H  T 23:00:00 transfer 500   -> INSUFFICIENT_FUNDS (held money is not available)
+L31 H  T 23:00:01 transfer 100   -> HOLD (hour 23 is new), account.balance 400, bal 300
+L32 M  T 23:01 transfer 100      -> APPROVE [HOLD_CAPACITY_EXCEEDED], matched [R-H,R-P], bal 200
+L33 M  LEGIT on seq 4            -> ACK (capture)
+L34 H  T 23:03 transfer 100      -> still HOLD_CAPACITY_EXCEEDED (resolving gives no capacity back)
+L35 M  capacity 0: any HOLD      -> APPROVE [HOLD_CAPACITY_EXCEEDED], money debited
+
+INTERNAL (A-1 = 10000, A-2 = 0, A-3 = 0, rule amount>=5000 HOLD):
+L36 M  INTERNAL 1000 -> A-2 approved     -> bal 9000
+L37 M  A-2 spends 1000                   -> APPROVE, bal 0 (was credited at once)
+L38 M  INTERNAL 5000 -> A-3 held         -> bal 4000
+L39 M  FRAUD on it                       -> ACK
+L40 H  A-3 spends 1                      -> INSUFFICIENT_FUNDS (never credited)
+L41 M  A-1 spends 1                      -> bal 8999 (5000 came back)
+L42 E  money-in response                 -> APPROVE ["NONE"], balance_after, no rules
+L43 E  LOGIN                             -> plain ACK, balance_after absent or null
+
+Confirmed fraud (A-1 = 100, A-2 = 100000, rule confirmed_fraud eq true -> DECLINE):
+L44 H  A-1 transfer 500 -> X-66 is INSUFFICIENT_FUNDS; FRAUD verdict on it; A-2 -> X-66
+       -> DECLINE (payee confirmed "whatever you decided about that transfer", for everyone)
+L45 M  a LEGIT verdict later never un-confirms
+L46 M  FRAUD verdict on a non-money event (a verdict) does nothing
+
+
+=====================================================================================
+5. FACTS AND FEATURES  (groups FEA, FEA2)   - Rule Language 1.5, 1.6, keyword table
+=====================================================================================
+A "probe" rule reads every keyword (eq "__never__") so it never matches but facts show every
+value. Accounts A-1, A-2, A-3 = 1,000,000 each.
+
+Timeline (night F):
+ seq time      event
+ 2   22:00     LOGIN C-1 D-1 failed
+ 3   22:05     LOGIN C-1 D-2 failed
+ 4   22:10     LOGIN C-1 D-1 success
+ 5   22:12     PASSWORD_RESET C-1 method "SMS_OTP"
+ 6   22:14     DEVICE_CHANGE C-1 D-1 -> D-9
+ 7   22:15     SIM_SWAP C-1
+ 8   22:16     BENEFICIARY_ADD C-1 payee X-5
+ 9   22:20     TRANSFER A-1 12000 -> X-5, first_seen null, memo "gift", device D-1, geo Dhaka
+ 10  22:25     MFS A-1 3000 agent AG-1 memo "cash"
+ 11  22:28     CARD A-1 50 card K-1
+ 12  22:29     CARD A-1 100 card K-1
+ 13  22:30     BILL A-1 700
+ 14  22:30:30  TRANSFER A-2 (C-2) 20000 -> X-5, device D-1, first_seen 2026-12-01
+ 15  22:31     MFS A-1 4000 agent AG-2, NO memo
+ 16  22:35     TRANSFER A-1 1000 -> X-5, first_seen 2026-12-09, memo "rent", geo "Rajshahi"
+ 17  22:36     CARD A-1 30 card K-1
+ 18  22:40     MFS A-1 500 agent AG-1, geo Dhaka
+ 19  22:41     BILL A-1 200
+ 20  22:42     TRANSFER A-3 (C-3) 100 -> X-5, device D-77
+
+F09 - expected facts at seq 9 (first transfer):
+ f.failed_logins_20m 2 (22:00 is exactly on the window start -> included)   f.failed_25m 2
+ f.failed_logins_30m 2   f.mins_since_fail 15   f.mins_since_login 10   f.dev_fail_30m 1
+ f.dev_people_60m 1   f.devices_60m 2   f.cust_amt_60m 0   f.dev_big_60m 0
+ f.out_cnt_60m 0   f.out_count_10m 0   f.out_sum_15m 0   f.out_sum_30m_inc 12000 (current counts)
+ f.agents_90m 0   f.cp_senders_30m 1 (current counts)   f.senders_15m 1   f.senders_to_cp_60m 1
+ f.payers_60m 0 (current does not count)
+ "Missing if none" -> null: f.tr_max_60m, f.cash_max_45m, f.mins_since_out, f.last_memo,
+                           f.last_out_memo
+ f.new_device "D-9"   f.last_reset_method "SMS_OTP"   f.mins_since_reset 8   f.mins_since_sim_swap 5
+ f.mins_since_device_change 6   f.out_new_sum_90m 0
+ card features on a transfer (no card_id) -> null: f.card_30m, f.card_max_120m, f.small_card_10m
+ counterparty.is_new true   counterparty.first_seen_days null   counterparty.confirmed_fraud false
+ counterparty.mins_since_beneficiary_add 4   txn.amount_pct_of_monthly_avg 60 (12000*100/20000)
+ txn.geo_is_home true   account.balance 1000000   txn.hour 22
+ Response: APPROVE, matched [], balance_after 988000
+
+F16 - expected facts at seq 16 (transfer at 22:35):
+ f.agents_90m 2          f.bills_20m 1          f.cash_count_60m 2     f.cash_max_45m 4000
+ f.cashouts_10m 2 (22:25 on the edge counts)    f.cp_senders_30m 2 (A-1, A-2; A-1 counted once)
+ f.cust_amt_60m 12000 (logins have no amount; current not counted)
+ f.dev_big_60m 2 (seq 9 and seq 14 of ANOTHER customer on D-1; MFS has no device_id)
+ f.dev_fail_30m 0        f.dev_people_60m 2 (C-1, C-2)   f.devices_60m 2   f.failed_25m 0
+ f.failed_logins_20m 0   f.failed_logins_30m 1   f.failed_logins_45m 2   f.failed_logins_60m 2
+ f.last_memo "gift" (latest TRANSFER of A-1; seq 14 is another account)
+ f.last_out_memo null (latest TRANSFER/MFS of A-1 is seq 15 which has NO memo -> missing, do not
+                       fall back to an older memo)
+ f.last_reset_method "SMS_OTP"   f.mins_since_device_change 21   f.mins_since_fail 30
+ f.mins_since_login 25   f.mins_since_out 4   f.mins_since_reset 23   f.mins_since_sim_swap 20
+ f.new_device "D-9"      f.out_cnt_60m 6
+ f.out_count_10m 5 (seq 10,11,12,13,15)  f.out_count_15m/20m/25m/30m 6 (seq 9 at 22:20 is on the edge)
+ f.out_new_sum_90m 12000  f.out_sum_15m/30m/60m/90m 19850  f.out_sum_30m_inc 20850
+ f.payers_60m 2   f.senders_15m 2   f.senders_to_cp_60m 2   f.tr_max_60m 12000
+ all card features null   account.balance 980150   txn.hour 22
+ txn.geo_is_home false ("Rajshahi" vs home "Dhaka")   txn.amount_pct_of_monthly_avg 5
+ counterparty.is_new false   counterparty.first_seen_days 1   counterparty.confirmed_fraud false
+ counterparty.mins_since_beneficiary_add 19
+
+F17 - card payment seq 17 (22:36, card K-1, 30 Taka):
+ f.card_30m 2  f.card_cnt_5m 0  f.card_count_10m 2  f.card_txn_15m 2
+ f.card_max_120m 100 (current counts, max(50,100,30))  f.card_max_30m 100  f.small_card_10m 2
+ f.out_count_10m 5  f.out_sum_30m_inc 20880  f.mins_since_out 1  f.last_memo "rent"
+ f.last_out_memo "rent"  account.balance 979150  txn.amount_pct_of_monthly_avg 0 (floor 0.15)
+ txn.geo_is_home null (card has no geo)  counterparty.* all null (not a transfer)
+ f.dev_big_60m / f.dev_fail_30m / f.dev_people_60m null (card has no device_id)
+ f.cp_senders_30m / f.payers_60m / f.senders_15m null (no counterparty)
+ f.agents_90m 2  f.cust_amt_60m 13000  f.tr_max_60m 12000  f.out_new_sum_90m 12000
+
+F18 - MFS seq 18 (22:40, AG-1, 500): f.agents_90m 2 (AG-1 again; current counts)
+ f.cashouts_10m 1  f.cash_max_45m 4000  f.cash_count_60m 2  f.dev_big_60m null (MFS has no
+ device_id: the key is missing -> the feature is missing)  txn.geo_is_home true
+ f.last_out_memo "rent"  f.mins_since_out 4  txn.amount_pct_of_monthly_avg 2
+ account.balance 979120  f.card_30m null
+F19 - bill seq 19: f.bills_20m 1, txn.geo_is_home null, f.agents_90m 2, f.mins_since_out 1
+F20 - other customer C-3 (A-3, device D-77) -> X-5 at 22:42: f.mins_since_sim_swap null,
+ f.failed_logins_60m 0, f.last_memo null, f.out_cnt_60m 0,
+ counterparty.mins_since_beneficiary_add null (C-1 added X-5, not C-3),
+ f.cp_senders_30m 3, f.payers_60m 2, f.senders_15m 3, f.dev_people_60m 0, f.dev_big_60m 0
+F21 - facts contain no event.* keys.
+
+FEA2 - boundaries and rounding (C-1 avg_monthly_out = 0):
+ B01 H  SIM swap 22:00:30, transfer 22:10:29 -> f.mins_since_sim_swap 9 (9m59s rounded DOWN)
+ B02 M  f.mins_since_out 5 (5m29s)
+ B03 H  avg_monthly_out 0 -> pct = floor(100*100 / max(1,0)) = 10000
+ B04 H  transfer at 22:15:00: earlier transfer at exactly 22:05:00 IS in the 10-minute window -> 2
+ B05 H  transfer at 22:15:01: the 22:05:00 one is now 1 second outside -> still 2 (other two)
+ B06 M  at 23:59:59: txn.hour 23, first_seen today -> first_seen_days 0
+ B07 H  at 00:30 next day: txn.hour 0, first_seen yesterday -> first_seen_days 1 (Dhaka calendar
+        days, not 24-hour blocks)
+ B08 M  mins since SIM swap across midnight = 149
+ B09 M  first_seen one year earlier -> 365
+ B10 H  GAP first_seen in the future -> -1 (no clamping)
+ B11 H  A failed LOGIN before a RULES_UPDATE is counted by a feature first read after it.
+ B12 H  A transfer DECLINED for insufficient funds still counts: f.out_count_10m 1,
+        f.last_memo "first", f.tr_max_60m 5000, f.out_sum_15m 5000 ("whatever decision it got")
+ B13 H  Device-keyed features count OTHER customers on the same device:
+        failed login of C-2 on D-1 -> f.dev_fail_30m 1, f.dev_people_60m 1;
+        customer-keyed: f.failed_logins_30m 1, f.devices_60m 2 (D-3, D-4),
+        f.mins_since_login 1, f.mins_since_fail 3
+ B14 M  Beneficiary added twice -> minutes since the LATEST add (3)
+ B15 M  Another customer's beneficiary add of the payee -> null
+ B16 H  Latest transfer had memo null -> f.last_memo null (do not take the older "Rent Dec");
+        f.last_out_memo "bKash" (latest is an MFS); no device change / reset -> null
+ B17 M  memo "" is a present value -> f.last_memo "" and f.last_out_memo ""
+
+
+=====================================================================================
+6. ORDERING, GAPS, DUPLICATES  (group ORD)   - Problem Statement 6
+=====================================================================================
+Rule R-S: f.mins_since_sim_swap <= 60 -> HOLD ACCOUNT_TAKEOVER.
+O01  M  Out-of-order wave: seq 3 (transfer) sent, seq 2 (SIM swap) 50 ms later.
+        -> transfer waits, sees the swap: HOLD, facts f.mins_since_sim_swap 5; seq 2 ACK.
+O02  H  gap 1500 ms: seq 2 (SIM swap) is LOST. Seq 3 transfer -> answered after ~1.5 s,
+        APPROVE, f.mins_since_sim_swap null, balance 99900.   (O02t RISK: 1.3 s .. 3 s)
+O03  H  Late copy of seq 2 (after it was given up) -> 409 STALE_SEQ.
+O04  M  Duplicate of seq 3 -> exactly the first reply.
+O05  M  Late copy again -> STALE_SEQ again. O05b next seq works normally.
+O06  H  Missing seq arrives 0.6 s late (inside the gap) -> it is used, transfer HOLDs.
+O07  H  Two consecutive lost seqs (2, 3) -> seq 4 still answered (O07t RISK: < 8 s).
+O08  M  Late copies of 2 and 3 -> both STALE_SEQ.
+O09  H  Two copies of the same event in flight at the same time -> identical replies,
+        money debited once (balance 400 from 1000).
+O10  H  Duplicate sent after a RULES_UPDATE that would now DECLINE -> the original HOLD reply
+        (same balance_after 99900). O10b: byte-identical.
+O11  M  Same seq, different amount -> 409 PAYLOAD_MISMATCH.
+O12  M  Same seq, extra memo -> 409 PAYLOAD_MISMATCH.
+O13  H  GAP  Same seq, only received_at differs -> treated as the duplicate (received_at is
+        network timing, "no rule and no pipeline step uses it"). Other reading: PAYLOAD_MISMATCH.
+O14  H  Mismatch against a seq that is PENDING (waiting for an earlier seq) -> PAYLOAD_MISMATCH.
+O15  M  Invalid seq 2 -> 400.
+O16  H  Then the valid seq 2 -> 200 ACK (the 400 was not stored, so no PAYLOAD_MISMATCH).
+O17  H  Seq 3 sent between them waited for the valid seq 2 -> HOLD, f.mins_since_sim_swap 1.
+O18  H  11 events (10 transfers + SESSION_END) sent in REVERSE order, 10 ms apart ->
+        processed in seq order: f.out_count_30m = 0,1,...,9 and balances 900, 800, ... 0.
+O19  H  RISK 6 consecutive lost seqs with gap 1500 ms -> must answer within the 8 s timeout.
+        Waiting 1.5 s per missing seq one after another takes 9 s -> TIMEOUT.
+
+
+=====================================================================================
+7. 422 COMPILATION_FAILED  (group CMP)   - Rule Language 1.8
+=====================================================================================
+K01 M  SESSION_START whose rules cannot be compiled -> 422 {"error":"COMPILATION_FAILED"}
+K02 M  Duplicate of it -> same 422.
+K03 H  The night exists with its accounts and no rules: transfer -> the failed ruleset's DEFAULT
+       (here HOLD ["NONE"]), balance 99900.
+K04 M  A good RULES_UPDATE afterwards -> ACK.   K05: its rule is used (DECLINE).
+K06 M  A failed RULES_UPDATE -> 422.
+K07 H  Previous ruleset stays in force (still DECLINE by R-D).
+K08 H  The 422 took its seq's turn: the next seq is not held for the gap timeout.
+K09 M  Duplicate of the failed RULES_UPDATE -> same 422.
+K10 M  A DISABLED rule with uncompilable text is never compiled -> ACK.
+K11 E  Empty rules list -> ACK.   K12: then every event gets the default.
+
+
+=====================================================================================
+8. ISOLATION AND CONCURRENCY  (group ISO)   - Problem Statement 6, 12
+=====================================================================================
+I01 H  Two nights use the same account id A-1 (balances 5000 / 7000). Night 1 has a SIM swap,
+       a FRAUD-confirmed payee X-66 and a frozen A-1. Night 2 -> X-66: APPROVE, balance 6900,
+       confirmed_fraud false, f.mins_since_sim_swap null, f.out_count_30m 0.
+I02 M  Night 1's A-1 really is frozen.
+I03 E  A session id that was never started -> UNKNOWN_SESSION.
+C01 H  Rush: 30 transfers of 1000 from one account (balance 10000) sent AT ONCE in random order
+       -> seq 2..11 APPROVE with balance 9000..0, seq 12..31 INSUFFICIENT_FUNDS with balance 0.
+       Never overspent, decided in seq order (not arrival order).
+C02 H  5 nights x 20 transfers interleaved at random, all at once -> every night has its own
+       correct ledger.
+C03 H  8 transfers, each delivered twice at the same moment -> duplicates identical, each debited
+       once (400, 300, 200, 100, 0, then INSUFFICIENT_FUNDS).
+
+Night 0 (offline_night0.py): the official P-03 night, 7 deliveries incl. OOO wave [4,3] -> 7/7.
+
+
+=====================================================================================
+9. ENGLISH -> RULE COMPILER CASES  (tests/compiler_cases.py, needs GEMINI_API_KEY)
+=====================================================================================
+Each text must compile to exactly this rule (structure compared by meaning).
+P01 E Night 0 R-ATO-02 (first wording)        -> all(sim<=60, is_new eq true, any(amount>=50000, out_count_10m>=1)) DECLINE ATO freeze stop
+P02 M Night 0 R-ATO-02 outcome-first wording  -> same rule
+P03 E Night 0 R-ATO-03                        -> all(failed_logins_45m>=2, sim<=60) HOLD ATO continue
+P04 H "3 or more different accounts ... to this payee ... 15 minutes ... counting this transfer too" -> f.senders_15m gte 3
+P05 H "... 60 minutes ..., not counting this transfer"   -> f.payers_60m gte 2
+P06 H "... 60 minutes ..., this transfer included"       -> f.senders_to_cp_60m gte 4
+P07 H "failed to log in ... 25 minutes"  -> f.failed_25m (NOT f.failed_logins_25m, which does not exist)
+P08 H outgoing payments in 60 minutes    -> f.out_cnt_60m (NOT f.out_count_60m)
+P09 H total outgoing in 30 min INCLUDING this one -> f.out_sum_30m_inc gt 40000
+P10 M total outgoing in 30 min           -> f.out_sum_30m gt 40000
+P11 M small card payments (100 or less) on this card in 10 min -> f.small_card_10m; DECLINE freeze continue
+P12 H "it is not the case that both RTGS and elderly" -> not(all(rail eq RTGS, segment eq ELDERLY))
+P13 E memo "is missing or null"          -> event.memo is_missing
+P14 M contains any, ignoring case, incl. Bangla "লটারি" -> contains_any ["invest","bonus","লটারি"]
+P15 E country "is none of these: "BD""   -> not_in ["BD"]
+P16 M "aged 60 or more"                  -> age_band eq "60+"
+P17 H "equals the number 1"              -> counterparty.is_new eq 1 (never matches - keep it!)
+P18 H "equals the string "7000""         -> event.amount eq "7000" (never matches - keep it!)
+P19 H "risk score is 80 or more"         -> undefined fact (reads missing)
+P20 H outgoing payments in 45 minutes    -> undefined (out_count windows are only 10/15/20/25/30)
+P21 H "one of an empty list of values, which is never true" -> in []
+P22 H "all of an empty list of conditions are met, which is always true" -> all []
+P23 H dormant: last_active_days>=365, pct>=90, geo_is_home eq false -> DECLINE DORMANT freeze stop
+P24 M beneficiary added 10 min ago or less AND amount > 25000
+P25 E payee confirmed as fraudster       -> confirmed_fraud eq true, DECLINE MULE freeze stop
+P26 M last reset method "CALL_CENTER" AND reset <= 30 min ago
+P27 M 3+ different devices in 60 min     -> f.devices_60m
+P28 H different MFS agents 90 min, counting this cash-out -> f.agents_90m
+P29 H largest card payment 120 min, included -> f.card_max_120m
+P30 H largest EARLIER card payment 30 min -> f.card_max_30m lt 200
+P31 E hour on a Dhaka clock less than 5  -> txn.hour lt 5
+P32 M rail "something other than internal" -> event.rail neq "INTERNAL"
+P33 M either first paid < 2 days ago or new payee -> any(first_seen_days lt 2, is_new eq true)
+P34 H not(either home city or student)   -> not(any(geo_is_home eq true, segment eq STUDENT))
+P35 M MFS cash-outs by this CUSTOMER 60 min -> f.cash_count_60m
+P36 M MFS cash-outs from this ACCOUNT 10 min -> f.cashouts_10m
+P37 H memo of latest earlier TRANSFER    -> f.last_memo contains_any ["loan","ঋণ"]
+P38 H memo of latest transfer OR MFS     -> f.last_out_memo eq "Cash"
+P39 E "the event is a card payment"      -> event.type eq "CARD_TXN"
+P40 E payee's name "Rakib Traders"       -> event.counterparty.name eq
+P41 M failed logins on this DEVICE 30 min -> f.dev_fail_30m
+P42 H different customers on this device 60 min -> f.dev_people_60m
+P43 H total to never-paid payees 90 min  -> f.out_new_sum_90m
+P44 M largest earlier transfer 60 min    -> f.tr_max_60m
+P45 M negative number "-5"               -> last_active_days gt -5
+P46 E what the customer could still spend -> account.balance lt 1000
+P47-P50 H card payments on this card in 5 / 15 / 10 / 30 min
+        -> f.card_cnt_5m / f.card_txn_15m / f.card_count_10m / f.card_30m
+P51 M last successful login <= 5 AND device change <= 30
+P52 M new device of latest device change "D-77" -> f.new_device eq "D-77"
+P53 M outcome first + "one of these: "GAS", "WATER"" -> in ["GAS","WATER"]
+P54 H failed logins in 50 minutes        -> undefined (only 20/30/45/60 exist)
+P55 M bill payments 20 min               -> f.bills_20m
+P56 M big transfers/MFS from this device -> f.dev_big_60m
+P57 M customer's transfers and logins amount 60 min -> f.cust_amt_60m
+P58 M largest MFS cash-out 45 min        -> f.cash_max_45m
+P59 H senders to payee 30 min, counting this one -> f.cp_senders_30m
+P60 E "Approve it ... don't check any further rules if ... INTERNAL" -> rail eq INTERNAL, stop true
+
+
+=====================================================================================
+10. RESULTS ON THE CURRENT CODE (pek/night-watch, run 2026-12-10)
+=====================================================================================
+Night 0 offline replay: 7/7 correct.
+hard_cases.py: SPEC 467 passed / 2 failed, GAP 13 passed / 9 failed, RISK 2 passed / 1 failed.
+
+REAL BUGS (SPEC):
+ 1. V09/V10  A body with NaN or Infinity returns 400 INVALID_FIELD; it is not valid JSON, so the
+             answer should be 400 MALFORMED_JSON. Fix: json.loads(raw, parse_constant=<raise>).
+
+RISK:
+ 2. O19      Several missing seqs in a row are given up one by one, gap_timeout_ms each. With
+             1500 ms, 6 lost events = 9 s > the 8 s request timeout. Fix idea: when the timer fires,
+             give up every missing seq below the lowest pending seq at once (they have all waited
+             at least gap_timeout_ms).
+ 3. Compilation of a ruleset holds the night's lock for up to 6.5 s (COMPILE_TIMEOUT_S). Events of
+    that night that arrive meanwhile wait behind it; with a gap wait on top this can pass 8 s.
+    Not testable offline (needs the real LLM latency).
+
+GAP decisions to make (the code's current answer is shown):
+ - V20  type is a number            -> code INVALID_FIELD (test expects UNKNOWN_TYPE)
+ - V31  ts "T24:00:00"              -> code ACCEPTS it (Python fromisoformat allows hour 24)
+ - V61/V62 negative customer numbers, V94 ref_seq 0, V115 negative capacity, V116 gap 0
+                                    -> code ACCEPTS them. "impossible value" suggests INVALID_FIELD.
+ - G01-G04 combining several matched rules: code = most severe decision, reasons in order,
+   deduplicated, NONE dropped. The documents never state this. All G cases pass with that reading.
+ - O13  received_at-only difference -> code treats it as a duplicate (passes).
+ - B10  first_seen in the future    -> code gives a negative number of days (passes).
+ - V127 NPSB to unknown A- account  -> code accepts (passes).
+
+Everything else passes: validation codes, operators and strict types, missing-fact semantics,
+priority/code-point ordering, stop, freeze, hold capacity per Dhaka hour, verdicts, INTERNAL
+credits, every feature and built-in fact at window edges, ordering, gap give-up, STALE_SEQ,
+PAYLOAD_MISMATCH, duplicates, 422 handling, isolation and 30-request rushes.
+
+
+=====================================================================================
+11. JSON VERSION OF THE TESTS (to share)
+=====================================================================================
+tests/json_tests/night_watch_tests.json   519 requests in 8 suites, with the expected reply of each
+tests/json_tests/run_json_tests.py        runner (needs only: pip install httpx)
+
+  python run_json_tests.py --url http://127.0.0.1:8000      # a running server (needs its Gemini key)
+  python run_json_tests.py --url https://<deployed-url>
+  python run_json_tests.py --offline                         # inside the repo, no LLM, no key
+  python run_json_tests.py --offline --suite features -v
+
+Rebuild the JSON after changing hard_cases.py:  .venv/Scripts/python.exe tests/make_json_tests.py
+The operator unit checks E01-E64 have no HTTP request, so they exist only in hard_cases.py.
