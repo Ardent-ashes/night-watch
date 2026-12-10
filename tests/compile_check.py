@@ -78,6 +78,9 @@ async def run(spec):
     if kind == "gemini":
         compiler.MODEL = model
         fn = compiler._ask_gemini
+    elif kind == "luna":
+        compiler.LUNA_MODEL = model
+        fn = compiler._ask_luna
     else:
         compiler.CLAUDE_MODEL = model
         fn = compiler._ask_claude

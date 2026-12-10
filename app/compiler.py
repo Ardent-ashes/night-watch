@@ -1,7 +1,7 @@
 """Turn a ruleset's English rule texts into exact rules (Rule Language 1.1 - 1.8).
 
-Each rule text is sent to an LLM once (Claude Haiku first, Gemini as fallback;
-order set by LLM_ORDER); the compiled rule is cached by its text, so the same
+Each rule text is sent to an LLM once (Claude Haiku first, then Gemini, then
+OpenAI GPT-6 Luna as fallbacks; order set by LLM_ORDER); the compiled rule is cached by its text, so the same
 sentence in another night costs no second call. If any enabled
 rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
 """
@@ -14,6 +14,7 @@ log = logging.getLogger("compiler")
 
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+LUNA_MODEL = os.environ.get("LUNA_MODEL", "gpt-6-luna")
 TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "7.0"))      # whole ruleset (HTTP limit is 8 s)
 FIRST_TRY_S = float(os.environ.get("FIRST_TRY_S", "5.5"))          # then the fallback gets the rest
 
@@ -25,6 +26,7 @@ OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "i
 _cache = {}          # rule text -> compiled body (when/decision/reason/freeze/stop)
 _gemini = None
 _claude = None
+_openai = None
 
 PROMPT = r"""You translate ONE fraud rule, written in English by a bank's risk desk, into an exact JSON rule.
 
@@ -216,7 +218,21 @@ async def _ask_claude(prompt):
     return _parse(next(b.text for b in resp.content if b.type == "text"))
 
 
-PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", _ask_claude), "gemini": ("GEMINI_API_KEY", _ask_gemini)}
+async def _ask_luna(prompt):
+    global _openai
+    if _openai is None:
+        from openai import AsyncOpenAI
+        _openai = AsyncOpenAI(max_retries=0)
+    resp = await _openai.responses.create(
+        model=LUNA_MODEL, input=prompt, store=False,
+        text={"format": {"type": "json_object"}},
+    )
+    return _parse(resp.output_text)
+
+
+PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", _ask_claude),
+             "gemini": ("GEMINI_API_KEY", _ask_gemini),
+             "luna": ("OPENAI_API_KEY", _ask_luna)}
 
 
 async def _compile_text(text):
@@ -224,7 +240,7 @@ async def _compile_text(text):
     if text in _cache:
         return _cache[text]
     prompt = PROMPT + json.dumps(text, ensure_ascii=False)
-    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,gemini").split(",")]
+    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,gemini,luna").split(",")]
     usable = [PROVIDERS[p] for p in order if p in PROVIDERS and os.environ.get(PROVIDERS[p][0])]
     last = None
     for i, (_, ask) in enumerate(usable):
