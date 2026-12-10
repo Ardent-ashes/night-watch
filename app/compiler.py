@@ -1,7 +1,8 @@
 """Turn a ruleset's English rule texts into exact rules (Rule Language 1.1 - 1.8).
 
-Each rule text is sent to Gemini once; the compiled rule is cached by its text,
-so the same sentence in another night costs no second call. If any enabled
+Each rule text is sent to an LLM once (Claude Haiku first, Gemini as fallback;
+order set by LLM_ORDER); the compiled rule is cached by its text, so the same
+sentence in another night costs no second call. If any enabled
 rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
 """
 import asyncio
@@ -11,8 +12,10 @@ import os
 
 log = logging.getLogger("compiler")
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
-TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "6.5"))
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "7.0"))      # whole ruleset (HTTP limit is 8 s)
+FIRST_TRY_S = float(os.environ.get("FIRST_TRY_S", "5.5"))          # then the fallback gets the rest
 
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM",
@@ -20,7 +23,8 @@ REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM",
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 
 _cache = {}          # rule text -> compiled body (when/decision/reason/freeze/stop)
-_client = None
+_gemini = None
+_claude = None
 
 PROMPT = r"""You translate ONE fraud rule, written in English by a bank's risk desk, into an exact JSON rule.
 
@@ -177,26 +181,62 @@ def _check(body):
             "stop": body["stop"]}
 
 
-def _get_client():
-    global _client
-    if _client is None:
+def _parse(text):
+    """JSON object from a model reply (tolerates ```json fences)."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0]
+    return _check(json.loads(text))
+
+
+async def _ask_gemini(prompt):
+    global _gemini
+    if _gemini is None:
         from google import genai
-        _client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    return _client
+        _gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    resp = await _gemini.aio.models.generate_content(
+        model=MODEL, contents=prompt,
+        config={"response_mime_type": "application/json", "temperature": 0},
+    )
+    return _parse(resp.text)
+
+
+async def _ask_claude(prompt):
+    global _claude
+    if _claude is None:
+        import anthropic
+        _claude = anthropic.AsyncAnthropic(max_retries=0)
+    resp = await _claude.messages.create(
+        model=CLAUDE_MODEL, max_tokens=4000,
+        output_config={"effort": "low"},
+        messages=[{"role": "user", "content": prompt + "\n\nReply with the JSON object only."}],
+    )
+    if resp.stop_reason == "refusal":
+        raise CompileError("refused")
+    return _parse(next(b.text for b in resp.content if b.type == "text"))
+
+
+PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", _ask_claude), "gemini": ("GEMINI_API_KEY", _ask_gemini)}
 
 
 async def _compile_text(text):
+    """First configured provider in LLM_ORDER, then the next one if it fails."""
     if text in _cache:
         return _cache[text]
-    client = _get_client()
-    resp = await client.aio.models.generate_content(
-        model=MODEL,
-        contents=PROMPT + json.dumps(text, ensure_ascii=False),
-        config={"response_mime_type": "application/json", "temperature": 0},
-    )
-    body = _check(json.loads(resp.text))
-    _cache[text] = body
-    return body
+    prompt = PROMPT + json.dumps(text, ensure_ascii=False)
+    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,gemini").split(",")]
+    usable = [PROVIDERS[p] for p in order if p in PROVIDERS and os.environ.get(PROVIDERS[p][0])]
+    last = None
+    for i, (_, ask) in enumerate(usable):
+        try:
+            coro = ask(prompt)
+            body = await (asyncio.wait_for(coro, FIRST_TRY_S) if i < len(usable) - 1 else coro)
+            _cache[text] = body
+            return body
+        except Exception as e:
+            last = e
+            log.warning("compile attempt %d failed: %r", i + 1, e)
+    raise CompileError(f"no model could compile: {last!r}")
 
 
 async def compile_ruleset(ruleset):

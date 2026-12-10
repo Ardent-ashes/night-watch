@@ -1,8 +1,27 @@
 """Night Watch: HTTP layer. GET /health and POST /decide (Problem Statement 5)."""
 import json
 import logging
+import os
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+
+def _load_env_file():
+    """Local runs: read KEY=value lines from .env (never committed).
+    Variables already set in the environment (e.g. on Render) win."""
+    env = Path(__file__).resolve().parent.parent / ".env"
+    if not env.exists():
+        return
+    for line in env.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            if value.strip() and not os.environ.get(key.strip()):
+                os.environ[key.strip()] = value.strip()
+
+
+_load_env_file()
+
+from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse
 
 from .session import Night

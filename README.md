@@ -46,19 +46,20 @@ python tests/replay.py ../problem_set/Night_Watch_Night_0.json http://127.0.0.1:
 
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Environment: `GEMINI_API_KEY`, optional `GEMINI_MODEL` (default `gemini-flash-latest`)
+- Environment: `GEMINI_API_KEY`; optional `ANTHROPIC_API_KEY` (fallback), `GEMINI_MODEL` (default `gemini-flash-latest`), `CLAUDE_MODEL` (default `claude-haiku-5-5`)
 - Health check path: `/health`
 
 ## Tech stack
 
-Python 3.12, FastAPI, Uvicorn, Pydantic, httpx, Google Gen AI SDK (`google-genai`).
+Python 3.12, FastAPI, Uvicorn, Pydantic, httpx, Google Gen AI SDK (`google-genai`), Anthropic Python SDK (`anthropic`).
 State is kept in memory per `session_id`.
 
 ## AI models and tools used
 
 - **Gemini** (Google, via `google-genai`): used at runtime to translate the English rule texts into JSON rules.
+- **Claude Haiku 5.5** (Anthropic, via `anthropic`): runtime fallback, used only when Gemini fails or times out.
 - **Claude Code** (Anthropic): AI coding assistant used while writing this code.
 
 ## Credits
 
-FastAPI, Uvicorn, Pydantic, httpx and the Google Gen AI Python SDK (open source).
+FastAPI, Uvicorn, Pydantic, httpx, the Google Gen AI Python SDK and the Anthropic Python SDK (open source).
