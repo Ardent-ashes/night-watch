@@ -55,7 +55,14 @@ def _reject_constant(name):
     raise ValueError(name)
 
 
-@app.post("/decide")
+# Only for the /docs page: a JSON box with an example, so an event can be sent by hand.
+# The handler still reads the raw body itself (strict error codes).
+_DOCS_BODY = {"requestBody": {"required": True, "content": {"application/json": {
+    "schema": {"type": "object"},
+    "example": {'session_id': 'DOCS-01', 'seq': 1, 'received_at': '2026-12-10T22:30:00+06:00', 'ts': '2026-12-10T22:30:00+06:00', 'type': 'SESSION_START', 'config': {'night_start': '2026-12-10T22:30:00+06:00', 'night_end': '2026-12-11T04:00:00+06:00', 'hold_capacity_per_hour': 5, 'gap_timeout_ms': 1500, 'accounts': [{'account_id': 'A-113', 'customer_id': 'C-113', 'balance': 80000}], 'rules': {'version': 'R-1', 'default': {'decision': 'APPROVE', 'reason': 'NONE'}, 'rules': [{'id': 'R-ATO-02', 'priority': 10, 'enabled': True, 'text': "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."}]}}}}}}}
+
+
+@app.post("/decide", openapi_extra=_DOCS_BODY)
 async def decide(request: Request):
     raw = await request.body()
     try:
