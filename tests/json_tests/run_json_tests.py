@@ -170,7 +170,8 @@ async def main():
     else:
         client = httpx.AsyncClient(base_url=a.url.rstrip("/"), timeout=30)
         try:
-            r = await client.get("/health")
+            async with httpx.AsyncClient(base_url=a.url.rstrip("/"), timeout=30) as probe:
+                r = await probe.get("/health")
             print(f"/health -> {r.status_code} {r.text[:80]}")
         except Exception as e:
             print(f"cannot reach {a.url}: {e!r}")

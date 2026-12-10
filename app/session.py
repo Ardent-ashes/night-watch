@@ -6,12 +6,15 @@ strictly in seq order under the night's lock. A missing seq is waited for
 gap_timeout_ms and then given up.
 """
 import asyncio
+import os
 from datetime import datetime
 
 from .compiler import CompileError, compile_ruleset
 from .engine import run_rules
 from .features import Ctx
 from .validation import MONEY_IN, MONEY_OUT
+
+GAP_MARGIN_S = float(os.environ.get("GAP_MARGIN_S", "1.0"))
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
@@ -144,7 +147,11 @@ class Night:
     async def _start(self, ev, ts):
         cfg = ev["config"]
         self.capacity = cfg["hold_capacity_per_hour"]
-        self.gap_s = cfg["gap_timeout_ms"] / 1000.0
+        # Extra wait on top of gap_timeout_ms: under a burst, a request that was sent in time
+        # can sit in the server's queue for a moment before we see it. Giving its slot up too
+        # early turns it into STALE_SEQ. A late copy of a really dropped event comes at least
+        # 4 s after the slot is given up (Problem Statement 6.2), so the answers do not change.
+        self.gap_s = cfg["gap_timeout_ms"] / 1000.0 + GAP_MARGIN_S
         for a in cfg["accounts"]:
             self.available[a["account_id"]] = a["balance"]
             self.owner[a["account_id"]] = a["customer_id"]
