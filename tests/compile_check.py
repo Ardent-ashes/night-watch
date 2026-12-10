@@ -105,7 +105,10 @@ def same(got, want):
 
 async def run(spec):
     kind, model = spec.split(":", 1)
-    if kind == "luna":
+    if kind == "opus":
+        compiler.OPUS_MODEL = model
+        fn = compiler._ask_opus
+    elif kind == "luna":
         compiler.LUNA_MODEL = model
         fn = compiler._ask_luna
     else:

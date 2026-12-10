@@ -1,7 +1,7 @@
 """Turn a ruleset's English rule texts into exact rules (Rule Language 1.1 - 1.8).
 
-Each rule text is sent to an LLM once (Claude Haiku first, OpenAI GPT-6 Luna
-as fallback; order set by LLM_ORDER); the compiled rule is cached by its text, so the same
+Each rule text is sent to an LLM once (Claude Opus 5.5 in fast mode first, then
+Claude Haiku 5.5, then OpenAI GPT-6 Luna as fallbacks; order set by LLM_ORDER); the compiled rule is cached by its text, so the same
 sentence in another night costs no second call. If any enabled
 rule cannot be compiled, the whole ruleset fails (422 COMPILATION_FAILED).
 """
@@ -13,6 +13,8 @@ import os
 log = logging.getLogger("compiler")
 
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+OPUS_MODEL = os.environ.get("OPUS_MODEL", "claude-opus-5-5")
+OPUS_SPEED = os.environ.get("OPUS_SPEED", "fast")       # "fast" mode; "standard" to turn it off
 LUNA_MODEL = os.environ.get("LUNA_MODEL", "gpt-6-luna")
 TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "7.0"))      # whole ruleset (HTTP limit is 8 s)
 FIRST_TRY_S = float(os.environ.get("FIRST_TRY_S", "5.5"))          # then the fallback gets the rest
@@ -194,6 +196,15 @@ def _parse(text):
     return _check(json.loads(text))
 
 
+def _claude_messages(prompt):
+    """Split off the fixed instructions as a cached block; the rule text follows."""
+    head, rule = prompt[:len(PROMPT)], prompt[len(PROMPT):]
+    return [{"role": "user", "content": [
+        {"type": "text", "text": head, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": rule + "\n\nReply with the JSON object only."},
+    ]}]
+
+
 async def _ask_claude(prompt):
     global _claude
     if _claude is None:
@@ -202,7 +213,26 @@ async def _ask_claude(prompt):
     resp = await _claude.messages.create(
         model=CLAUDE_MODEL, max_tokens=4000,
         output_config={"effort": "low"},
-        messages=[{"role": "user", "content": prompt + "\n\nReply with the JSON object only."}],
+        messages=_claude_messages(prompt),
+    )
+    if resp.stop_reason == "refusal":
+        raise CompileError("refused")
+    return _parse(next(b.text for b in resp.content if b.type == "text"))
+
+
+async def _ask_opus(prompt):
+    """Claude Opus 5.5, fast mode, low effort. The server-side fallback re-runs a
+    policy-declined request on another model inside the same call."""
+    global _claude
+    if _claude is None:
+        import anthropic
+        _claude = anthropic.AsyncAnthropic(max_retries=0)
+    extra = {"speed": "fast"} if OPUS_SPEED == "fast" else {}
+    resp = await _claude.beta.messages.create(
+        model=OPUS_MODEL, max_tokens=8000,
+        betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+        output_config={"effort": "low"}, **extra,
+        messages=_claude_messages(prompt),
     )
     if resp.stop_reason == "refusal":
         raise CompileError("refused")
@@ -221,7 +251,8 @@ async def _ask_luna(prompt):
     return _parse(resp.output_text)
 
 
-PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", _ask_claude),
+PROVIDERS = {"opus": ("ANTHROPIC_API_KEY", _ask_opus),
+             "claude": ("ANTHROPIC_API_KEY", _ask_claude),
              "luna": ("OPENAI_API_KEY", _ask_luna)}
 
 
@@ -230,7 +261,7 @@ async def _compile_text(text):
     if text in _cache:
         return _cache[text]
     prompt = PROMPT + json.dumps(text, ensure_ascii=False)
-    order = [p.strip() for p in os.environ.get("LLM_ORDER", "claude,luna").split(",")]
+    order = [p.strip() for p in os.environ.get("LLM_ORDER", "opus,claude,luna").split(",")]
     usable = [PROVIDERS[p] for p in order if p in PROVIDERS and os.environ.get(PROVIDERS[p][0])]
     last = None
     for i, (_, ask) in enumerate(usable):
